@@ -80,7 +80,7 @@ curl -i -X POST http://localhost:8080/v1/sessions \
 
 선택 헤더 `Idempotency-Key`는 사용자별로 요청 콘텐츠·기기를 연결합니다. 키 유효기간 중 다른 요청 본문으로 재사용하면 409입니다. 같은 요청은 활성 세션을 재사용하고, 세션이 종료되거나 만료되면 새 세션을 발급합니다. 기본 세션 TTL은 30초, 키 유효기간은 5분입니다.
 
-## 테스트와 CI
+## 로컬 테스트
 
 ```bash
 ./gradlew --no-daemon build
@@ -90,7 +90,7 @@ curl -i -X POST http://localhost:8080/v1/sessions \
 
 주요 검증은 한도보다 많은 동시 요청, 기기 재사용, TTL 만료, 하트비트/종료, 멱등성 충돌·재시도, Redis 장애 응답, 캐시 미스 병합·무효화·pre-warm입니다. `naive` 테스트는 의도적으로 한도 초과를 재현합니다.
 
-`main` push와 PR에서 GitHub Actions가 JDK 21 및 Docker 환경으로 같은 빌드를 실행합니다.
+코드를 변경한 뒤 로컬에서 위 명령으로 테스트와 빌드를 확인합니다.
 
 로컬 확인 결과와 조건은 [검증 기록](docs/verification.md)에 정리했습니다.
 
