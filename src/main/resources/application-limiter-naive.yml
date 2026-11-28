@@ -1,0 +1,6 @@
+# 사용: --spring.profiles.active=limiter-naive
+# 비원자적 한도 검사. 동시 요청 시 한도 초과 발급이 재현된다.
+app:
+  session:
+    limiter: naive
+    naive-race-delay: 20ms

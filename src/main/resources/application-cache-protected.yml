@@ -1,0 +1,8 @@
+# 사용: --spring.profiles.active=cache-protected
+# (기본값과 동일) L1+L2, single-flight, TTL 지터. pre-warm은 관리 API로 실행한다.
+app:
+  cache:
+    l1-enabled: true
+    l2-enabled: true
+    single-flight-enabled: true
+    ttl-jitter-enabled: true

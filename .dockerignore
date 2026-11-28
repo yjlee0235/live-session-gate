@@ -1,0 +1,11 @@
+.git
+.github
+.gradle
+.gradle-home
+.kotlin
+build
+metrics-raw
+.idea
+.vscode
+.env
+*.log

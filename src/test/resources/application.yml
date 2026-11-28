@@ -1,0 +1,29 @@
+spring:
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+  data:
+    redis:
+      host: localhost
+      port: 6379
+  threads:
+    virtual:
+      enabled: true
+
+app:
+  session:
+    limiter: lua
+    ttl: 5s
+    naive-race-delay: 25ms
+  cache:
+    l1-enabled: true
+    l2-enabled: true
+    single-flight-enabled: true
+    ttl-jitter-enabled: true
+    db-query-delay: 40ms
+    live-ttl: 5s
+    vod-ttl: 5s
+    ttl: 5s

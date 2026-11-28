@@ -1,0 +1,8 @@
+# 사용: --spring.profiles.active=cache-naive
+# Redis 단독, 고정 TTL. 만료 시점에 요청이 몰리면 DB로 스탬피드가 발생한다.
+app:
+  cache:
+    l1-enabled: false
+    l2-enabled: true
+    single-flight-enabled: false
+    ttl-jitter-enabled: false

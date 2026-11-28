@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  # 호스트 앱과 compose 앱 모두 공개된 호스트 8080 포트에서 한 번만 수집한다.
+  # compose의 extra_hosts 설정이 Linux에서도 host.docker.internal을 제공한다.
+  - job_name: live-session-gate
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8080"]

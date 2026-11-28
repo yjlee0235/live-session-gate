@@ -1,0 +1,29 @@
+# Gradle / build
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.project
+.classpath
+.settings/
+.vscode/
+out/
+
+# OS / local
+.DS_Store
+*.log
+*.swp
+.env
+metrics-raw/*
+!metrics-raw/.gitkeep
+
+# Kotlin
+.kotlin/
+
+# local gradle cache used on this machine
+.gradle-home/
