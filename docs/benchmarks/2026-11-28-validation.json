@@ -1,0 +1,231 @@
+{
+  "date": "2026-11-28 (Asia/Seoul)",
+  "purpose": "Local harness validation; branch smoke runs use different conditions and are not a performance comparison.",
+  "source_state": "Working tree before committing the load-test harness",
+  "host": {
+    "os": "Darwin",
+    "release": "27.2.0",
+    "machine": "arm64",
+    "cpu_model": "Apple M4 Pro"
+  },
+  "docker": {
+    "NCPU": 12,
+    "MemTotal": 8217751552,
+    "Architecture": "aarch64",
+    "OSType": "linux",
+    "ServerVersion": "28.4.0",
+    "OperatingSystem": "Docker Desktop"
+  },
+  "compose": "2.39.4-desktop.1",
+  "experiments": [
+    {
+      "arguments": {
+        "scenario": "cache",
+        "mode": "protected",
+        "runs": 3,
+        "rate": 80,
+        "vus": 20,
+        "duration": "15s",
+        "warmup": "10s",
+        "prewarm": false
+      },
+      "runs": [
+        {
+          "environment": "local load test",
+          "p95_ms": 3.03882675,
+          "p99_ms": 6.15645375,
+          "rps": 80.0533689126084,
+          "workload_duration_ms": 14990,
+          "error_rate": 0,
+          "request_count": 1200,
+          "dropped_iterations": 0,
+          "db_queries_during_test": 1
+        },
+        {
+          "environment": "local load test",
+          "p95_ms": 2.703541,
+          "p99_ms": 6.124291,
+          "rps": 80.05599253432875,
+          "workload_duration_ms": 15002,
+          "error_rate": 0,
+          "request_count": 1201,
+          "dropped_iterations": 0,
+          "db_queries_during_test": 1
+        },
+        {
+          "environment": "local load test",
+          "p95_ms": 2.638167,
+          "p99_ms": 4.995375,
+          "rps": 80.05599253432875,
+          "workload_duration_ms": 15002,
+          "error_rate": 0,
+          "request_count": 1201,
+          "dropped_iterations": 0,
+          "db_queries_during_test": 1
+        }
+      ],
+      "medians": {
+        "p95_ms": 2.703541,
+        "p99_ms": 6.124291,
+        "rps": 80.05599253432875,
+        "workload_duration_ms": 15002,
+        "error_rate": 0,
+        "request_count": 1201,
+        "dropped_iterations": 0,
+        "db_queries_during_test": 1
+      }
+    },
+    {
+      "arguments": {
+        "scenario": "sessions",
+        "mode": "protected",
+        "runs": 3,
+        "rate": 80,
+        "vus": 20,
+        "duration": "15s",
+        "warmup": "10s",
+        "prewarm": false
+      },
+      "runs": [
+        {
+          "granted": 2,
+          "denied": 18,
+          "errors": 0,
+          "active": 2,
+          "over_limit": 0,
+          "dropped_iterations": 0
+        },
+        {
+          "granted": 2,
+          "denied": 18,
+          "errors": 0,
+          "active": 2,
+          "over_limit": 0,
+          "dropped_iterations": 0
+        },
+        {
+          "granted": 2,
+          "denied": 18,
+          "errors": 0,
+          "active": 2,
+          "over_limit": 0,
+          "dropped_iterations": 0
+        }
+      ],
+      "medians": {
+        "granted": 2,
+        "denied": 18,
+        "errors": 0,
+        "active": 2,
+        "over_limit": 0,
+        "dropped_iterations": 0
+      }
+    },
+    {
+      "arguments": {
+        "scenario": "sessions",
+        "mode": "naive",
+        "runs": 1,
+        "rate": 80,
+        "vus": 20,
+        "duration": "15s",
+        "warmup": "2s",
+        "prewarm": false
+      },
+      "runs": [
+        {
+          "granted": 20,
+          "denied": 0,
+          "errors": 0,
+          "active": 20,
+          "over_limit": 18,
+          "dropped_iterations": 0
+        }
+      ],
+      "medians": {
+        "granted": 20,
+        "denied": 0,
+        "errors": 0,
+        "active": 20,
+        "over_limit": 18,
+        "dropped_iterations": 0
+      }
+    },
+    {
+      "arguments": {
+        "scenario": "cache",
+        "mode": "naive",
+        "runs": 1,
+        "rate": 20,
+        "vus": 20,
+        "duration": "3s",
+        "warmup": "2s",
+        "prewarm": false
+      },
+      "runs": [
+        {
+          "environment": "local load test",
+          "p95_ms": 9.67120445,
+          "p99_ms": 87.34195174999999,
+          "rps": 20.24974687816402,
+          "workload_duration_ms": 2963,
+          "error_rate": 0,
+          "request_count": 60,
+          "dropped_iterations": 0,
+          "db_queries_during_test": 2
+        }
+      ],
+      "medians": {
+        "rps": 20.24974687816402,
+        "workload_duration_ms": 2963,
+        "error_rate": 0,
+        "request_count": 60,
+        "dropped_iterations": 0,
+        "db_queries_during_test": 2
+      },
+      "note": "표본 1,000건 미만: 지연 백분위 중앙값 생략"
+    },
+    {
+      "arguments": {
+        "scenario": "cache",
+        "mode": "protected",
+        "runs": 1,
+        "rate": 20,
+        "vus": 20,
+        "duration": "3s",
+        "warmup": "2s",
+        "prewarm": true
+      },
+      "runs": [
+        {
+          "environment": "local load test",
+          "p95_ms": 5.1565,
+          "p99_ms": 7.230133199999998,
+          "rps": 20.28599933488527,
+          "workload_duration_ms": 3007,
+          "error_rate": 0,
+          "request_count": 61,
+          "dropped_iterations": 0,
+          "db_queries_during_test": 0
+        }
+      ],
+      "medians": {
+        "rps": 20.28599933488527,
+        "workload_duration_ms": 3007,
+        "error_rate": 0,
+        "request_count": 61,
+        "dropped_iterations": 0,
+        "db_queries_during_test": 0
+      },
+      "note": "표본 1,000건 미만: 지연 백분위 중앙값 생략"
+    }
+  ],
+  "failure_recovery": {
+    "injection": "Stop the isolated app during cache measurement",
+    "exit_code": 1,
+    "success": false,
+    "containers_remaining": 0,
+    "volumes_remaining": 0,
+    "lock_remaining": false
+  }
+}

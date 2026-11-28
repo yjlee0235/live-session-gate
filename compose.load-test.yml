@@ -1,0 +1,82 @@
+# scripts/load-test.py supplies a unique project and output directory per experiment.
+services:
+  mysql:
+    image: mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+    cpus: 1.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    environment:
+      MYSQL_DATABASE: live_session_gate
+      MYSQL_ROOT_PASSWORD: benchmark-root
+      MYSQL_USER: app
+      MYSQL_PASSWORD: benchmark-app
+    command: ["--innodb-buffer-pool-size=128M", "--max-connections=100"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+  redis:
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
+    command: ["redis-server", "--appendonly", "no", "--save", "", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  app:
+    image: live-session-gate-bench:local
+    build:
+      context: .
+      args:
+        BUILD_IMAGE: eclipse-temurin:21-jdk-jammy@sha256:b2711c65970c1227197c29c46e669bfdbb137524e9da0e664703a140ec25a040
+        RUNTIME_IMAGE: eclipse-temurin:21-jre-jammy@sha256:a8bff88f760e87e0c8844f8461f807c203fd5e8f78c951c843024647e965eaf5
+    cpus: 2.0
+    mem_limit: 1g
+    memswap_limit: 1g
+    environment:
+      JAVA_TOOL_OPTIONS: -Xms512m -Xmx512m -XX:ActiveProcessorCount=2 -XX:+UseG1GC
+      SPRING_THREADS_VIRTUAL_ENABLED: "false"
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/live_session_gate?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=UTF-8
+      SPRING_DATASOURCE_USERNAME: app
+      SPRING_DATASOURCE_PASSWORD: benchmark-app
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
+      APP_SESSION_LIMITER: ${BENCH_LIMITER:-lua}
+      APP_SESSION_TTL: 30s
+      APP_SESSION_IDEMPOTENCY_TTL: 5m
+      APP_SESSION_NAIVE_RACE_DELAY: 20ms
+      APP_CACHE_L1_ENABLED: ${BENCH_CACHE_PROTECTION:-true}
+      APP_CACHE_L2_ENABLED: "true"
+      APP_CACHE_SINGLE_FLIGHT_ENABLED: ${BENCH_CACHE_PROTECTION:-true}
+      APP_CACHE_TTL_JITTER_ENABLED: ${BENCH_CACHE_PROTECTION:-true}
+      APP_CACHE_TTL: 10s
+      APP_CACHE_LIVE_TTL: 8s
+      APP_CACHE_VOD_TTL: 30s
+      APP_CACHE_JITTER_RATIO: "0.3"
+      APP_CACHE_DB_QUERY_DELAY: 80ms
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  k6:
+    image: grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276
+    profiles: [load]
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    user: ${BENCH_UID:-1000}:${BENCH_GID:-1000}
+    working_dir: /work
+    environment:
+      BASE_URL: http://app:8080
+    volumes:
+      - ./k6:/work/k6:ro
+      - ${BENCH_OUTPUT_DIR:?Use scripts/load-test.py}:/work/metrics-raw
+volumes:
+  mysql-data:

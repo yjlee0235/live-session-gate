@@ -1,7 +1,6 @@
 import http from "k6/http";
 import { check, fail } from "k6";
 import { Counter, Gauge, Rate, Trend } from "k6/metrics";
-import { textSummary } from "https://jslib.k6.io/k6-summary/0.0.2/index.js";
 
 const BASE = __ENV.BASE_URL || "http://localhost:8080";
 const CONTENT = __ENV.CONTENT_ID || "live-kickoff";
@@ -29,7 +28,9 @@ export const options = {
     },
   },
   thresholds: {
-    content_request_failed: ["rate<0.05"],
+    content_request_failed: ["rate==0"],
+    checks: ["rate==1"],
+    dropped_iterations: ["count==0"],
   },
 };
 
@@ -128,11 +129,12 @@ export function handleSummary(data) {
     workload_duration_ms: workloadDurationMs,
     error_rate: failed.rate,
     request_count: reqs.count,
+    dropped_iterations: data.metrics.dropped_iterations?.values.count || 0,
     db_queries_during_test: dbQueries ? dbQueries.values.value : null,
   };
   console.log("k6 latency summary:", JSON.stringify(compact, null, 2));
   return {
-    stdout: textSummary(data, { indent: " ", enableColors: true }),
+    stdout: JSON.stringify(compact, null, 2) + "\n",
     "metrics-raw/cache-stampede-spike-summary.json": JSON.stringify({ compact, raw: data }, null, 2),
   };
 }

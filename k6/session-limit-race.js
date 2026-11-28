@@ -1,7 +1,6 @@
 import http from "k6/http";
 import { check, fail } from "k6";
-import { Counter } from "k6/metrics";
-import { textSummary } from "https://jslib.k6.io/k6-summary/0.0.2/index.js";
+import { Counter, Gauge } from "k6/metrics";
 
 const BASE = __ENV.BASE_URL || "http://localhost:8080";
 const USER = __ENV.USER_ID || "user-limit-2";
@@ -12,8 +11,17 @@ const VUS = parseInt(__ENV.VUS || "20", 10);
 const granted = new Counter("sessions_granted");
 const denied = new Counter("sessions_denied");
 const errors = new Counter("sessions_errors");
+const active = new Gauge("sessions_active");
+const overLimit = new Gauge("sessions_over_limit");
+const luaViolations = new Gauge("lua_over_limit_violations");
 
 export const options = {
+  thresholds: {
+    sessions_errors: ["count==0"],
+    lua_over_limit_violations: ["value==0"],
+    checks: ["rate==1"],
+    dropped_iterations: ["count==0"],
+  },
   scenarios: {
     race: {
       executor: "per-vu-iterations",
@@ -44,6 +52,7 @@ export function setup() {
 }
 
 export default function (data) {
+  errors.add(0);
   const deviceId = `device-${data.runId}-${__VU}-${__ITER}`;
   const res = http.post(
     `${BASE}/v1/sessions`,
@@ -63,7 +72,7 @@ export default function (data) {
   );
   if (res.status === 201 || res.status === 200) {
     granted.add(1);
-  } else if (res.status === 409) {
+  } else if (res.status === 409 && res.json().code === "CONCURRENT_LIMIT_EXCEEDED") {
     denied.add(1);
   } else {
     errors.add(1);
@@ -81,6 +90,10 @@ export function teardown(data) {
   const body = listed.json();
   const activeCount = body.activeCount;
   const overLimitViolations = Math.max(0, activeCount - LIMIT);
+  if (body.limit !== LIMIT) fail("설정한 계정 한도와 실제 한도가 다릅니다.");
+  active.add(activeCount);
+  overLimit.add(overLimitViolations);
+  luaViolations.add(data.limiter === "lua" ? overLimitViolations : 0);
   const report = {
     scenario: "session-limit-race",
     environment: "local load test",
@@ -100,8 +113,17 @@ export function teardown(data) {
 }
 
 export function handleSummary(data) {
+  const count = (name) => data.metrics[name]?.values.count || 0;
+  const compact = {
+    granted: count("sessions_granted"),
+    denied: count("sessions_denied"),
+    errors: count("sessions_errors"),
+    active: data.metrics.sessions_active?.values.value ?? null,
+    over_limit: data.metrics.sessions_over_limit?.values.value ?? null,
+    dropped_iterations: count("dropped_iterations"),
+  };
   return {
-    stdout: textSummary(data, { indent: " ", enableColors: true }),
-    "metrics-raw/session-limit-race-summary.json": JSON.stringify(data, null, 2),
+    stdout: JSON.stringify(compact, null, 2) + "\n",
+    "metrics-raw/session-limit-race-summary.json": JSON.stringify({ compact, raw: data }, null, 2),
   };
 }

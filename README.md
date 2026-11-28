@@ -61,6 +61,73 @@ curl -i -X POST http://localhost:8080/v1/sessions \
 
 종료: `docker compose --profile app down`. 실험용 DB 데이터까지 삭제할 때만 `-v`를 추가합니다.
 
+## 부하 테스트 아키텍처
+
+현재 구현은 Media API의 재생 제어 경로를 대상으로 합니다. 재생 요청을 받아 동시시청 한도를 확인하고 메타데이터·매니페스트 URL을 반환합니다. 매니페스트 URL은 스텁이며 영상 바이트나 DRM 라이선스는 전송하지 않습니다.
+
+```text
+호스트: Python 실행 스크립트 (초기화·워밍업·반복·결과 보관)
+  └─ 독립 Compose 프로젝트 / 내부 네트워크 / 호스트 포트 공개 없음
+       ├─ k6 (1 CPU / 512 MiB)
+       │    ├─ 준비 확인: /actuator/health, / 설정 검증
+       │    ├─ 워밍업: 콘텐츠 조회, 세션 실험은 발급·하트비트·종료 포함
+       │    └─ 측정: 세션 동시 요청 또는 콘텐츠 고정 RPS
+       │              ↓ HTTP, http://app:8080
+       ├─ Media API 앱 (2 CPU / 1 GiB, JVM 힙 512 MiB)
+       │    ├─ 계정·이용권 조회 ───────────────→ MySQL
+       │    ├─ 슬롯 발급·갱신·종료 ───────────→ Redis Lua
+       │    └─ 콘텐츠 메타 → Caffeine L1 → Redis L2 → MySQL
+       ├─ Redis (0.5 CPU / 256 MiB, maxmemory 128 MiB)
+       └─ MySQL (1 CPU / 1 GiB, buffer pool 128 MiB)
+```
+
+세션 실험은 승인·거절·활성 세션·한도 초과 수를, 캐시 실험은 콘텐츠 요청의 지연·처리량·HTTP 오류·DB 조회 증가량을 기록합니다. Prometheus/Grafana는 이 전용 환경에서 실행하지 않습니다.
+
+실제 영상·DRM과 연동할 경우 Media API의 범위와 미디어 전달 경로를 분리합니다. 아래는 **확장 시의 개념도이며 아직 구현하지 않았습니다.**
+
+```text
+플레이어 → Media API → 계정·이용권·재생 정책 / 세션 저장소
+    │         └─ 재생 URL·인증 정보 반환, 필요 시 외부 서비스 연동
+    ├─ 매니페스트·영상 세그먼트 요청 → CDN → 미디어 오리진·패키저
+    └─ DRM 라이선스 요청 → 서비스의 라이선스 프록시 → DRM 라이선스 서비스
+```
+
+영상 전송에는 인코딩·패키징된 HLS/DASH 매니페스트와 세그먼트가 필요합니다([CloudFront 설명](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/on-demand-streaming-video.html)). DRM은 플레이어의 라이선스 요청을 검증하고 정책을 적용해 라이선스 서비스와 연동하는 경로가 추가됩니다([Widevine 설명](https://developers.google.com/widevine/drm/overview)).
+
+확장 시에는 Media API 지연·오류 외에 CDN 처리량·캐시 적중률·오리진 부하와 라이선스 발급·갱신·만료·권한 거절을 별도로 측정해야 합니다. 실제 재생 시작 시간·끊김·복호화 성공 여부는 DRM을 지원하는 실제 플레이어·기기에서 검증해야 하며, 현재 k6 HTTP 테스트만으로 확인할 수 없습니다.
+
+## 자원 제한 환경으로 부하 테스트
+
+필수: Docker Compose 2.24+, Python 3.9+. Docker에 CPU 6개 이상·메모리 4 GiB 이상을 할당합니다. macOS/Linux 또는 Windows의 WSL 환경에서 실행합니다. 앱·DB·Redis·k6는 모두 컨테이너로 실행하므로 호스트의 JDK·k6 설치는 필요하지 않습니다.
+
+```bash
+# 기본: 매번 초기화, 10초 워밍업, 80 RPS × 15초 측정, 3회 반복
+python3 scripts/load-test.py cache
+python3 scripts/load-test.py cache --mode naive
+
+# 동시시청: 한도 2, 동시 요청 20, 3회 반복
+python3 scripts/load-test.py sessions
+python3 scripts/load-test.py sessions --mode naive
+
+# 캐시 미리 적재 후 시작
+python3 scripts/load-test.py cache --prewarm
+```
+
+`--runs`와 `--warmup`은 공통 조건, `--rate`·`--duration`은 캐시 부하, `--vus`는 세션 동시 요청 수를 바꿉니다. 비교군에서는 동일한 값을 사용합니다. `cache --mode naive`는 L1·single-flight·지터를 끄고, `sessions --mode naive`는 리미터만 바꿉니다. 기본 세션 TTL이 30초이므로 세션 레이스는 그 안에 끝나는 작은 부하로 실행합니다.
+
+반복마다 새 DB 볼륨·Redis·앱을 시작해 시드 데이터와 JVM/L1 상태를 초기화합니다. 준비 확인과 워밍업을 마치면 측정 스크립트가 세션 또는 L1/L2 캐시를 비웁니다. `--prewarm`은 측정 직전에 캐시를 미리 채웁니다. 이때의 준비 요청과 DB 조회는 측정 통계에서 제외합니다. 종료·실패 시에는 해당 실험의 컨테이너·네트워크·볼륨만 정리하며 개발용 환경은 별도로 유지합니다. SIGKILL·Docker 중단 시에는 남은 프로젝트와 잠금 디렉터리를 수동 정리해야 할 수 있습니다.
+
+`compose.load-test.yml`은 공식 이미지의 멀티 아키텍처 digest를 고정하고 CPU·메모리·swap 한도를 명시합니다. JVM은 힙 512 MiB·논리 CPU 2개·G1 GC·Virtual Threads off로 고정합니다. k6 스크립트는 실행 중 외부 JavaScript를 다운로드하지 않습니다.
+
+결과는 `metrics-raw/load-test/<실행 ID>/`에 저장합니다.
+
+- `environment.json`: 소스 커밋·수정 여부·실행 파일 SHA-256·호스트 CPU 모델·Docker CPU/메모리·아키텍처·버전·실행 조건
+- `run-N/`: 실제 Compose 설정·서버와 k6의 자원 한도·이미지 ID·아키텍처·단계별 로그·k6 원자료
+- `summary.json`: 반복별 결과와 중앙값. 각 반복의 요청이 1,000건 미만이면 p95/p99 중앙값 생략
+- `status.json`: 실험 성공 여부. 오류·누락된 부하(`dropped_iterations`)·Lua 한도 초과·자원 제한 미적용·OOM은 실패 처리
+
+CPU 한도는 CPU 시간 상한이며 성능을 동일하게 만드는 예약이 아닙니다. 다른 프로그램·컨테이너를 줄이고 같은 머신에서 전후를 비교하세요. ARM과 x86은 각 아키텍처의 이미지를 네이티브로 실행하며, 머신이 다르면 절대 응답시간·처리량과 비원자적 레이스의 초과 수가 달라질 수 있습니다. CPU·디스크·Docker VM·스케줄링·TTL 지터 차이도 남습니다. 결과에는 모든 반복과 편차를 함께 확인해야 합니다.
+
 ## API
 
 | 메서드 | 경로 | 동작 |
@@ -107,7 +174,7 @@ curl -i -X POST http://localhost:8080/v1/sessions \
 
 개별 캐시 기법은 `APP_CACHE_L1_ENABLED`, `APP_CACHE_SINGLE_FLIGHT_ENABLED`, `APP_CACHE_TTL_JITTER_ENABLED`로 제어합니다. `VIRTUAL_THREADS=true`는 선택 사항입니다. 원본 조회의 인위 지연은 `app.cache.db-query-delay`로 조절합니다.
 
-별도로 k6를 설치한 뒤 실행합니다.
+기존에 실행한 앱에서 수동으로 실험하려면 호스트에 k6를 설치한 뒤 아래 명령을 사용합니다. 위 전용 스크립트는 이 설치가 필요하지 않습니다.
 
 ```bash
 mkdir -p metrics-raw
