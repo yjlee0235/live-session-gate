@@ -103,6 +103,7 @@ class LayeredContentCacheStampedeTest {
             singleFlight = SingleFlight(),
             objectMapper = mapper,
             metrics = AppMetrics(SimpleMeterRegistry()),
+            invalidation = ContentCacheInvalidation(caffeine, mapper),
         )
     }
 

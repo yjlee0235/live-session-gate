@@ -8,9 +8,12 @@ import com.livesessiongate.domain.ContentMetadata
 import com.livesessiongate.domain.ContentType
 import com.livesessiongate.metrics.AppMetrics
 import com.livesessiongate.session.RedisKeys
+import org.springframework.core.io.ClassPathResource
 import org.springframework.data.redis.core.StringRedisTemplate
+import org.springframework.data.redis.core.script.DefaultRedisScript
 import org.springframework.stereotype.Component
 import java.time.Duration
+import java.util.UUID
 
 @Component
 class LayeredContentCache(
@@ -20,7 +23,16 @@ class LayeredContentCache(
     private val singleFlight: SingleFlight<String, ContentMetadata>,
     private val objectMapper: ObjectMapper,
     private val metrics: AppMetrics,
+    private val invalidation: ContentCacheInvalidation,
 ) {
+    private val revisionScript = stringScript("lua/content-cache-revision.lua")
+    private val storeScript = longScript("lua/content-cache-store.lua")
+    private val invalidateScript = longScript("lua/content-cache-invalidate.lua")
+
+    private data class LoadVersion(val local: Long, val shared: String) {
+        fun flightKey(contentId: String) = "$local:$shared:$contentId"
+    }
+
     fun getOrLoad(contentId: String, loader: () -> ContentMetadata): ContentMetadata {
         if (props.cache.l1Enabled) {
             l1.getIfPresent(contentId)?.let {
@@ -29,71 +41,95 @@ class LayeredContentCache(
             }
             metrics.recordCache("l1", "miss")
         }
+        // Capture before reading L2 as well as before a DB load.
+        val version = loadVersion()
         if (props.cache.l2Enabled) {
             readL2(contentId)?.let { value ->
                 metrics.recordCache("l2", "hit")
-                if (props.cache.l1Enabled) {
-                    l1.put(contentId, value)
-                }
+                cacheLocally(value, version)
                 return value
             }
             metrics.recordCache("l2", "miss")
         }
         return if (props.cache.singleFlightEnabled) {
-            singleFlight.execute(contentId) { loadAndStore(contentId, loader) }
+            singleFlight.execute(version.flightKey(contentId)) { loadAndStore(contentId, loader, version) }
         } else {
-            loadAndStore(contentId, loader)
+            loadAndStore(contentId, loader, version)
         }
     }
 
     fun prewarm(contentId: String, loader: () -> ContentMetadata): ContentMetadata {
-        val value = if (props.cache.singleFlightEnabled) {
-            singleFlight.execute(contentId) { loadAndStore(contentId, loader, forceReload = true) }
+        // Other instances must evict their previous value, and this refresh must not
+        // join a loader that started before invalidation.
+        invalidate(contentId)
+        return loadAndStore(contentId, loader, loadVersion(), forceReload = true)
+    }
+
+    fun invalidate(contentId: String) = invalidateShared(contentId)
+
+    fun invalidateAll() = invalidateShared(null)
+
+    private fun invalidateShared(contentId: String?) {
+        try {
+            redis.execute(
+                invalidateScript,
+                listOf(REVISION_KEY, RedisKeys.content(contentId ?: "")),
+                UUID.randomUUID().toString(),
+                ContentCacheInvalidation.CHANNEL,
+                objectMapper.writeValueAsString(ContentCacheInvalidation.Event(contentId)),
+                if (contentId == null) "all" else "one",
+                "${RedisKeys.content("")}*",
+            )
+        } finally {
+            // The caller does not have to wait for its own asynchronous message.
+            invalidation.evictLocal(contentId)
+        }
+    }
+
+    private fun loadVersion(): LoadVersion {
+        val local = invalidation.generation()
+        val shared = if (props.cache.l1Enabled || props.cache.l2Enabled) {
+            requireNotNull(redis.execute(revisionScript, listOf(REVISION_KEY), UUID.randomUUID().toString()))
         } else {
-            loadAndStore(contentId, loader, forceReload = true)
+            ""
         }
-        return value
-    }
-
-    fun invalidate(contentId: String) {
-        l1.invalidate(contentId)
-        redis.delete(RedisKeys.content(contentId))
-    }
-
-    fun invalidateAll() {
-        l1.invalidateAll()
-        val keys = redis.keys("${RedisKeys.content("")}*")
-        if (!keys.isNullOrEmpty()) {
-            redis.delete(keys)
-        }
+        return LoadVersion(local, shared)
     }
 
     private fun loadAndStore(
         contentId: String,
         loader: () -> ContentMetadata,
+        version: LoadVersion,
         forceReload: Boolean = false,
     ): ContentMetadata {
         if (!forceReload && props.cache.l2Enabled) {
             readL2(contentId)?.let { value ->
-                if (props.cache.l1Enabled) {
-                    l1.put(contentId, value)
-                }
+                cacheLocally(value, version)
                 return value
             }
         }
         val value = loader()
-        store(value)
+        store(value, version)
         return value
     }
 
-    private fun store(value: ContentMetadata) {
-        val ttl = effectiveTtl(value)
-        if (props.cache.l2Enabled) {
-            redis.opsForValue().set(RedisKeys.content(value.contentId), objectMapper.writeValueAsString(value), ttl)
-        }
-        if (props.cache.l1Enabled) {
-            l1.put(value.contentId, value)
-        }
+    private fun store(value: ContentMetadata, version: LoadVersion) {
+        if (!props.cache.l1Enabled && !props.cache.l2Enabled) return
+        val stored = redis.execute(
+            storeScript,
+            listOf(REVISION_KEY, RedisKeys.content(value.contentId)),
+            version.shared,
+            objectMapper.writeValueAsString(value),
+            effectiveTtl(value).toMillis().coerceAtLeast(1).toString(),
+            props.cache.l2Enabled.toString(),
+        )
+        // A load predating any invalidation may finish for its caller, but must
+        // not repopulate either cache with the old snapshot.
+        if (stored == 1L) cacheLocally(value, version)
+    }
+
+    private fun cacheLocally(value: ContentMetadata, version: LoadVersion) {
+        if (props.cache.l1Enabled) invalidation.putIfCurrent(value, version.local)
     }
 
     private fun effectiveTtl(value: ContentMetadata): Duration {
@@ -107,5 +143,21 @@ class LayeredContentCache(
     private fun readL2(contentId: String): ContentMetadata? {
         val json = redis.opsForValue().get(RedisKeys.content(contentId)) ?: return null
         return runCatching { objectMapper.readValue<ContentMetadata>(json) }.getOrNull()
+    }
+
+    private fun stringScript(path: String) =
+        DefaultRedisScript<String>().apply {
+            setLocation(ClassPathResource(path))
+            setResultType(String::class.java)
+        }
+
+    private fun longScript(path: String) =
+        DefaultRedisScript<Long>().apply {
+            setLocation(ClassPathResource(path))
+            setResultType(Long::class.javaObjectType)
+        }
+
+    companion object {
+        private const val REVISION_KEY = "csl:cache:content:revision"
     }
 }

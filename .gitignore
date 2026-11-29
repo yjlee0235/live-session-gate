@@ -24,6 +24,7 @@ metrics-raw/*
 
 # Kotlin
 .kotlin/
+.serena/
 
 # local gradle cache used on this machine
 .gradle-home/
