@@ -9,17 +9,82 @@
 
 영상 전송·DRM을 구현하지 않으며, 관리 API와 시드 계정은 로컬 실험용입니다. 사용자 인증·권한 검사는 구현 범위에 포함하지 않습니다.
 
+## 아키텍처
+
+### AS IS 현재 구현
+
+재생 제어만 담당합니다. 매니페스트 URL은 스텁이며 영상 바이트와 DRM 라이선스는 나가지 않습니다. 앱이 여러 대여도 L1과 single-flight는 프로세스 안에서만 동작하고, Redis는 단일 서버 기준입니다.
+
+```mermaid
+flowchart LR
+  client["클라이언트<br/>k6 · curl"]
+
+  subgraph api ["Media API · Spring Boot MVC"]
+    session["세션 발급 · 하트비트 · 종료"]
+    meta["콘텐츠 메타 조회"]
+    l1["Caffeine L1<br/>앱 프로세스 단위"]
+  end
+
+  mysql[("MySQL<br/>계정 · 이용권 · 콘텐츠")]
+  redis[("Redis<br/>세션 Lua · 멱등성 · 공유 L2")]
+  prom["Prometheus"]
+  grafana["Grafana"]
+
+  client --> session
+  client --> meta
+  session -->|"계정 · 한도"| mysql
+  session -->|"원자적 슬롯"| redis
+  meta --> l1
+  l1 -->|"L1 미스"| redis
+  meta -->|"L2 미스. 앱이 MySQL 조회"| mysql
+  session -->|"/actuator/prometheus"| prom
+  meta --> prom
+  prom --> grafana
+```
+
+공유 L2에 값이 없을 때 앱이 MySQL에서 원본을 조회합니다. 인스턴스 사이 L1 무효화는 [공유 캐시와 인스턴스 간 L1 무효화](#공유-캐시와-인스턴스-간-l1-무효화)에, 이 구성을 띄우는 검증 환경은 [부하 테스트 아키텍처](#부하-테스트-아키텍처)에 그렸습니다.
+
+### TO BE 영상과 DRM 연동
+
+아래는 실제 재생과 라이선스를 붙일 때의 개념도입니다. **아직 구현하지 않았습니다.** Media API는 재생 URL과 인증 정보만 돌려주고, 매니페스트·세그먼트와 DRM 라이선스는 그 바깥 경로로 둡니다.
+
+```mermaid
+flowchart LR
+  player["플레이어"]
+
+  subgraph control ["재생 제어"]
+    api["Media API<br/>계정 · 이용권 · 재생 정책 · 세션"]
+    store[("계정 · 이용권 · 세션 저장소")]
+  end
+
+  subgraph delivery ["미디어 전달"]
+    cdn["CDN"]
+    origin["미디어 오리진 · 패키저"]
+  end
+
+  subgraph license ["DRM"]
+    proxy["라이선스 프록시"]
+    drm["DRM 라이선스 서비스"]
+  end
+
+  player -->|"재생 요청"| api
+  api --> store
+  api -->|"재생 URL · 인증 정보"| player
+  player -->|"매니페스트 · 세그먼트"| cdn
+  cdn --> origin
+  player -->|"라이선스 요청"| proxy
+  proxy --> drm
+```
+
+측정해야 할 항목은 [부하 테스트 아키텍처](#부하-테스트-아키텍처)의 확장 설명을 따릅니다. 재생 시작·끊김·복호화는 이 HTTP 테스트만으로 확인하지 않습니다.
+
 ## 기술 구성
 
-JDK 21 · Kotlin 2.1.21 · Spring Boot 3.5.16 MVC · Gradle 8.14.3 · Redis 7.4 · MySQL 8.4 · Caffeine · Testcontainers · k6
+- 언어·빌드: JDK 21, Kotlin 2.1.21, Spring Boot 3.5.16 MVC, Gradle 8.14.3
+- 데이터: Redis 7.4, MySQL 8.4, Caffeine
+- 검증: Testcontainers, k6
 
-```text
-k6 / curl → Spring Boot MVC
-              ├─ 세션 발급/하트비트/종료 → Redis Lua
-              └─ 콘텐츠 조회 → Caffeine L1 → Redis L2 → MySQL
-                                  + 키 단위 single-flight / TTL 지터
-              └─ /actuator/prometheus → Prometheus → Grafana
-```
+요청 경로는 위의 AS IS 그림과 같습니다. 세션은 Redis Lua로, 콘텐츠 메타는 Caffeine L1 → Redis L2 → MySQL로 내려가며 키 단위 single-flight와 TTL 지터를 탑니다. 메트릭은 `/actuator/prometheus`에서 Prometheus를 거쳐 Grafana로 갑니다.
 
 Lua 스크립트는 만료 슬롯 정리, 같은 기기 재사용, 한도 검사, 슬롯 추가를 한 번에 처리합니다. Redis 장애 시 세션 발급은 HTTP 503으로 거절합니다. 하트비트는 TTL을 연장하고 종료는 슬롯을 반환합니다.
 
@@ -29,12 +94,18 @@ single-flight와 L1은 **앱 프로세스 단위**입니다. 여러 앱 인스�
 
 Redis L2가 모든 앱 인스턴스가 사용하는 **global cache**입니다. 별도 캐시 서버를 추가하지 않습니다. 각 앱은 자신의 Caffeine L1을 유지하며, 같은 Redis의 `csl:cache:content:invalidate` 채널을 구독합니다.
 
-```text
-앱 A: invalidate(contentId)
-  └─ Redis Lua: revision 변경 + 공유 L2 DEL + PUBLISH (원자적)
-       ├─ 앱 A → 해당 Caffeine 항목 제거
-       └─ 앱 B/C/... → 해당 Caffeine 항목 제거
-                          └─ 다음 조회: 공유 L2 → 없으면 MySQL
+```mermaid
+flowchart TB
+  appA["앱 A<br/>invalidate contentId"]
+  lua["Redis Lua<br/>revision 변경 + 공유 L2 DEL + PUBLISH"]
+  l1a["앱 A<br/>해당 Caffeine 항목 제거"]
+  l1b["앱 B · C · …<br/>해당 Caffeine 항목 제거"]
+  next["다음 조회<br/>공유 L2 → 없으면 MySQL"]
+
+  appA --> lua
+  lua --> l1a
+  lua --> l1b
+  l1b --> next
 ```
 
 - 기존 개별 무효화 API는 모든 구독 앱의 해당 L1을, 전체 무효화 API는 모든 L1을 비웁니다. 메시지 예시는 `{"contentId":"live-kickoff"}`이며 `{"contentId":null}`은 전체 제거입니다.
@@ -89,34 +160,28 @@ curl -i -X POST http://localhost:8080/v1/sessions \
 
 ## 부하 테스트 아키텍처
 
-현재 구현은 Media API의 재생 제어 경로를 대상으로 합니다. 재생 요청을 받아 동시시청 한도를 확인하고 메타데이터·매니페스트 URL을 반환합니다. 매니페스트 URL은 스텁이며 영상 바이트나 DRM 라이선스는 전송하지 않습니다.
+현재 구현은 Media API의 재생 제어 경로를 대상으로 합니다. 제품 경계는 [AS IS](#as-is-현재-구현)와 같고, 아래는 그 경로를 재는 **검증 환경**입니다. 재생 요청을 받아 동시시청 한도를 확인하고 메타데이터·매니페스트 URL을 반환합니다. 매니페스트 URL은 스텁이며 영상 바이트나 DRM 라이선스는 전송하지 않습니다.
 
-```text
-호스트: Python 실행 스크립트 (초기화·워밍업·반복·결과 보관)
-  └─ 독립 Compose 프로젝트 / 내부 네트워크 / 호스트 포트 공개 없음
-       ├─ k6 (1 CPU / 512 MiB)
-       │    ├─ 준비 확인: /actuator/health, / 설정 검증
-       │    ├─ 워밍업: 콘텐츠 조회, 세션 실험은 발급·하트비트·종료 포함
-       │    └─ 측정: 세션 동시 요청 또는 콘텐츠 고정 RPS
-       │              ↓ HTTP, http://app:8080
-       ├─ Media API 앱 (2 CPU / 1 GiB, JVM 힙 512 MiB)
-       │    ├─ 계정·이용권 조회 ───────────────→ MySQL
-       │    ├─ 슬롯 발급·갱신·종료 ───────────→ Redis Lua
-       │    └─ 콘텐츠 메타 → Caffeine L1 → Redis L2 → MySQL
-       ├─ Redis (0.5 CPU / 256 MiB, maxmemory 128 MiB)
-       └─ MySQL (1 CPU / 1 GiB, buffer pool 128 MiB)
+```mermaid
+flowchart TB
+  py["호스트<br/>Python 실행 스크립트<br/>초기화 · 워밍업 · 반복 · 결과 보관"]
+
+  subgraph bench ["독립 Compose · 내부 네트워크 · 호스트 포트 없음"]
+    k6["k6<br/>1 CPU / 512 MiB"]
+    app["Media API<br/>2 CPU / 1 GiB · JVM 힙 512 MiB<br/>Caffeine L1은 프로세스 안"]
+    redis[("Redis<br/>0.5 CPU / 256 MiB · maxmemory 128 MiB")]
+    mysql[("MySQL<br/>1 CPU / 1 GiB · buffer pool 128 MiB")]
+  end
+
+  py --> k6
+  k6 -->|"준비: /actuator/health · 설정 검증<br/>워밍업 · 측정 HTTP app:8080"| app
+  app -->|"계정 · 이용권 · 콘텐츠 원본"| mysql
+  app -->|"세션 Lua · 공유 L2"| redis
 ```
 
-세션 실험은 승인·거절·활성 세션·한도 초과 수를, 캐시 실험은 콘텐츠 요청의 지연·처리량·HTTP 오류·DB 조회 증가량을 기록합니다. Prometheus/Grafana는 이 전용 환경에서 실행하지 않습니다.
+k6 측정은 세션 동시 요청이거나 콘텐츠 고정 RPS입니다. 세션 실험은 승인·거절·활성 세션·한도 초과 수를, 캐시 실험은 콘텐츠 요청의 지연·처리량·HTTP 오류·DB 조회 증가량을 기록합니다. Prometheus/Grafana는 이 전용 환경에서 실행하지 않습니다.
 
-실제 영상·DRM과 연동할 경우 Media API의 범위와 미디어 전달 경로를 분리합니다. 아래는 **확장 시의 개념도이며 아직 구현하지 않았습니다.**
-
-```text
-플레이어 → Media API → 계정·이용권·재생 정책 / 세션 저장소
-    │         └─ 재생 URL·인증 정보 반환, 필요 시 외부 서비스 연동
-    ├─ 매니페스트·영상 세그먼트 요청 → CDN → 미디어 오리진·패키저
-    └─ DRM 라이선스 요청 → 서비스의 라이선스 프록시 → DRM 라이선스 서비스
-```
+실제 영상·DRM과 연동할 경우 Media API의 범위와 미디어 전달 경로를 분리합니다. 그 경계는 [TO BE](#to-be-영상과-drm-연동) 그림이며 아직 구현하지 않았습니다. 재생 URL·인증 정보는 Media API가 반환하고, 매니페스트·세그먼트는 CDN을 거쳐 오리진·패키저로, DRM 라이선스는 라이선스 프록시를 거쳐 라이선스 서비스로 갑니다.
 
 영상 전송에는 인코딩·패키징된 HLS/DASH 매니페스트와 세그먼트가 필요합니다([CloudFront 설명](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/on-demand-streaming-video.html)). DRM은 플레이어의 라이선스 요청을 검증하고 정책을 적용해 라이선스 서비스와 연동하는 경로가 추가됩니다([Widevine 설명](https://developers.google.com/widevine/drm/overview)).
 
