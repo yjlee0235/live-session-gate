@@ -20,6 +20,7 @@ import org.springframework.web.bind.annotation.RestController
 data class AppInfo(
     val name: String,
     val limiter: String,
+    val fullLimitPolicy: String,
     val virtualThreads: Boolean,
     val cache: Map<String, Any>,
 )
@@ -37,6 +38,7 @@ class AdminController(
     fun root(): AppInfo = AppInfo(
         name = "live-session-gate",
         limiter = props.session.limiter,
+        fullLimitPolicy = props.session.fullLimitPolicy,
         virtualThreads = virtualThreads,
         cache = mapOf(
             "l1Enabled" to props.cache.l1Enabled,
@@ -44,6 +46,9 @@ class AdminController(
             "singleFlightEnabled" to props.cache.singleFlightEnabled,
             "ttlJitterEnabled" to props.cache.ttlJitterEnabled,
             "dbQueryDelayMs" to props.cache.dbQueryDelay.toMillis(),
+            "l1PubsubInvalidationEnabled" to props.cache.l1PubsubInvalidationEnabled,
+            "l1TtlMs" to props.cache.l1Ttl.toMillis(),
+            "l1VersionCheckEnabled" to props.cache.l1VersionCheckEnabled,
         ),
     )
 

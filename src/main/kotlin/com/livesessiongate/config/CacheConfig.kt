@@ -11,11 +11,11 @@ import org.springframework.context.annotation.Configuration
 class CacheConfig {
     @Bean
     fun contentL1Cache(props: AppProperties): Cache<String, ContentMetadata> {
-        val ttl = maxOf(props.cache.ttl, props.cache.liveTtl, props.cache.vodTtl)
-        // 지터로 L2가 조금 더 길 수 있으므로 L1은 기본 TTL의 1.5배로 둔다.
+        // Pub/Sub은 at-most-once이므로 L1 TTL을 L2보다 짧게 둔다.
+        // maximumSize 퇴출은 W-TinyLFU이다. LRU가 아니다.
         return Caffeine.newBuilder()
             .maximumSize(props.cache.l1MaxSize)
-            .expireAfterWrite(ttl.multipliedBy(3).dividedBy(2))
+            .expireAfterWrite(props.cache.l1Ttl)
             .build()
     }
 

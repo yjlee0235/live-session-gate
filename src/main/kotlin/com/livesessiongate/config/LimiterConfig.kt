@@ -10,6 +10,7 @@ import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.data.redis.core.script.DefaultRedisScript
 import java.time.Clock
 
+
 @Configuration
 class LimiterConfig {
     @Bean
@@ -19,9 +20,19 @@ class LimiterConfig {
         acquireScript: DefaultRedisScript<List<*>>,
         heartbeatScript: DefaultRedisScript<List<*>>,
         releaseScript: DefaultRedisScript<List<*>>,
-        clock: Clock,
+        pruneScript: DefaultRedisScript<List<*>>,
+        flushScript: DefaultRedisScript<List<*>>,
+        props: AppProperties,
     ): ConcurrentLimitService =
-        LuaConcurrentLimitService(redis, acquireScript, heartbeatScript, releaseScript, clock)
+        LuaConcurrentLimitService(
+            redis,
+            acquireScript,
+            heartbeatScript,
+            releaseScript,
+            pruneScript,
+            flushScript,
+            props,
+        )
 
     @Bean
     @ConditionalOnProperty(name = ["app.session.limiter"], havingValue = "naive")

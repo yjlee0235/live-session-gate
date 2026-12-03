@@ -55,6 +55,8 @@ app:
     idempotency-ttl: 5m
     # naive 한도 검사에서 레이스를 안정적으로 드러내기 위한 인위적 지연
     naive-race-delay: 20ms
+    # reject: 한도 초과 거절 / evict-lru: 가장 오래 쉰 세션을 밀어내고 발급
+    full-limit-policy: reject
   cache:
     l1-enabled: true
     l2-enabled: true
@@ -67,3 +69,7 @@ app:
     # 스탬피드를 로컬에서 눈으로 볼 수 있게 원본(DB) 조회에 넣는 지연
     db-query-delay: 80ms
     l1-max-size: 10000
+    # Pub/Sub 유실 시 stale L1 상한. L2 LIVE 8초/VOD 30초보다 짧다.
+    l1-ttl: 2s
+    l1-pubsub-invalidation-enabled: true
+    l1-version-check-enabled: true

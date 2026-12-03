@@ -9,5 +9,8 @@ if ARGV[4] == 'all' then
 else
     redis.call('DEL', KEYS[2])
 end
-redis.call('PUBLISH', ARGV[2], ARGV[3])
+-- ARGV[6]이 false이면 구독자에 알리지 않는다. 생략하면 발행한다.
+if ARGV[6] == nil or ARGV[6] == '' or ARGV[6] == 'true' then
+    redis.call('PUBLISH', ARGV[2], ARGV[3])
+end
 return 1

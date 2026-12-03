@@ -23,6 +23,8 @@ data class CreateSessionResponse(
     val heartbeatIntervalSeconds: Long,
     val expiresAt: Instant,
     val reused: Boolean,
+    val evictedSessionId: String? = null,
+    val evictedDeviceId: String? = null,
 )
 
 data class HeartbeatRequest(

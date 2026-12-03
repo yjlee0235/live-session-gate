@@ -28,6 +28,7 @@ class LayeredContentCache(
     private val revisionScript = stringScript("lua/content-cache-revision.lua")
     private val storeScript = longScript("lua/content-cache-store.lua")
     private val invalidateScript = longScript("lua/content-cache-invalidate.lua")
+    private val originInstanceId = props.cache.instanceId.ifBlank { UUID.randomUUID().toString() }
 
     private data class LoadVersion(val local: Long, val shared: String) {
         fun flightKey(contentId: String) = "$local:$shared:$contentId"
@@ -71,14 +72,20 @@ class LayeredContentCache(
 
     private fun invalidateShared(contentId: String?) {
         try {
+            val event = ContentCacheInvalidation.Event(
+                contentId = contentId,
+                scope = if (contentId == null) "ALL" else "ONE",
+                originInstanceId = originInstanceId,
+            )
             redis.execute(
                 invalidateScript,
                 listOf(REVISION_KEY, RedisKeys.content(contentId ?: "")),
                 UUID.randomUUID().toString(),
                 ContentCacheInvalidation.CHANNEL,
-                objectMapper.writeValueAsString(ContentCacheInvalidation.Event(contentId)),
+                objectMapper.writeValueAsString(event),
                 if (contentId == null) "all" else "one",
                 "${RedisKeys.content("")}*",
+                props.cache.l1PubsubInvalidationEnabled.toString(),
             )
         } finally {
             // The caller does not have to wait for its own asynchronous message.

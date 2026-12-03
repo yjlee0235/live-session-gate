@@ -8,6 +8,7 @@ import com.livesessiongate.api.dto.SessionView
 import com.livesessiongate.api.error.AccountNotFoundException
 import com.livesessiongate.api.error.ConcurrentLimitExceededException
 import com.livesessiongate.api.error.RedisUnavailableException
+import com.livesessiongate.api.error.SessionEvictedException
 import com.livesessiongate.api.error.SessionNotFoundException
 import com.livesessiongate.config.AppProperties
 import com.livesessiongate.content.ContentMetadataService
@@ -53,8 +54,16 @@ class SessionService(
         val heartbeat = heartbeatInterval(content.contentType)
         val response = when (result) {
             is AcquireResult.Granted -> {
-                metrics.recordAcquire("granted")
-                toResponse(result.session, content.manifestUrl, content.contentType.name, heartbeat, reused = false)
+                metrics.recordAcquire(if (result.evictedSessionId == null) "granted" else "granted_evict")
+                toResponse(
+                    result.session,
+                    content.manifestUrl,
+                    content.contentType.name,
+                    heartbeat,
+                    reused = false,
+                    evictedSessionId = result.evictedSessionId,
+                    evictedDeviceId = result.evictedDeviceId,
+                )
             }
             is AcquireResult.Reused -> {
                 metrics.recordAcquire("reused")
@@ -89,6 +98,10 @@ class SessionService(
                 metrics.recordHeartbeat("not_found")
                 throw SessionNotFoundException(sessionId)
             }
+            is HeartbeatResult.Evicted -> {
+                metrics.recordHeartbeat("evicted")
+                throw SessionEvictedException(result.sessionId, result.reason)
+            }
         }
     }
 
@@ -101,6 +114,7 @@ class SessionService(
         }
         when (result) {
             is ReleaseResult.Released -> metrics.recordRelease("released")
+            ReleaseResult.AlreadyClosed -> metrics.recordRelease("already_closed")
             ReleaseResult.NotFound -> {
                 metrics.recordRelease("not_found")
                 throw SessionNotFoundException(sessionId)
@@ -122,6 +136,8 @@ class SessionService(
         contentType: String,
         heartbeat: Duration,
         reused: Boolean,
+        evictedSessionId: String? = null,
+        evictedDeviceId: String? = null,
     ) = CreateSessionResponse(
         sessionId = session.sessionId,
         userId = session.userId,
@@ -132,5 +148,7 @@ class SessionService(
         heartbeatIntervalSeconds = heartbeat.toSeconds(),
         expiresAt = session.expiresAt,
         reused = reused,
+        evictedSessionId = evictedSessionId,
+        evictedDeviceId = evictedDeviceId,
     )
 }

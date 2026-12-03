@@ -1,21 +1,27 @@
 package com.livesessiongate.support
 
+import com.livesessiongate.config.AppProperties
 import com.livesessiongate.config.RedisConfig
 import com.livesessiongate.session.AcquireCommand
 import com.livesessiongate.session.LuaConcurrentLimitService
 import org.springframework.data.redis.core.StringRedisTemplate
-import java.time.Clock
 import java.time.Duration
 import java.util.UUID
 
-fun newLuaService(redis: StringRedisTemplate, clock: Clock = Clock.systemUTC()): LuaConcurrentLimitService {
+fun newLuaService(
+    redis: StringRedisTemplate,
+    policy: String = "reject",
+): LuaConcurrentLimitService {
     val scripts = RedisConfig()
+    val props = AppProperties().apply { session.fullLimitPolicy = policy }
     return LuaConcurrentLimitService(
         redis = redis,
         acquireScript = scripts.acquireScript(),
         heartbeatScript = scripts.heartbeatScript(),
         releaseScript = scripts.releaseScript(),
-        clock = clock,
+        pruneScript = scripts.pruneScript(),
+        flushScript = scripts.flushScript(),
+        props = props,
     )
 }
 

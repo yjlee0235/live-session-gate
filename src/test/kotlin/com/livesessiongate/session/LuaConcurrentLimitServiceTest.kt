@@ -9,9 +9,6 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 import org.springframework.data.redis.core.StringRedisTemplate
 import java.time.Duration
-import java.time.Clock
-import java.time.Instant
-import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
@@ -75,16 +72,20 @@ class LuaConcurrentLimitServiceTest {
     }
 
     @Test
-    fun `활성 세션 조회는 만료 메타를 직접 삭제하지 않는다`() {
-        val instant = Instant.parse("2030-01-01T00:00:00Z")
-        val writer = newLuaService(redis, Clock.fixed(instant, ZoneOffset.UTC))
-        val reader = newLuaService(redis, Clock.fixed(instant.plusSeconds(31), ZoneOffset.UTC))
-        val granted = writer.acquire(acquireCommand(limit = 1)) as AcquireResult.Granted
-        assertThat(reader.listActive("user-limit-2")).isEmpty()
-        assertThat(redis.hasKey(RedisKeys.session(granted.session.sessionId))).isTrue()
-        val refreshed = writer.heartbeat(granted.session.sessionId, Duration.ofSeconds(60))
-        assertThat(refreshed).isInstanceOf(HeartbeatResult.Ok::class.java)
-        assertThat(reader.listActive("user-limit-2")).hasSize(1)
+    fun `만료 전 조회는 세션 메타를 지우지 않고 만료 후에는 prune가 지운다`() {
+        val granted = limiter.acquire(acquireCommand(limit = 1)) as AcquireResult.Granted
+        assertThat(limiter.listActive("user-limit-2")).hasSize(1)
+        assertThat(redis.hasKey(RedisKeys.session("user-limit-2", granted.session.sessionId))).isTrue()
+        assertThat(redis.hasKey(RedisKeys.sidIndex(granted.session.sessionId))).isTrue()
+        assertThat(redis.hasKey("csl:session:${granted.session.sessionId}")).isFalse()
+
+        val short = limiter.acquire(
+            acquireCommand(userId = "expiring-user", limit = 1, ttl = Duration.ofMillis(200)),
+        ) as AcquireResult.Granted
+        Thread.sleep(350)
+        assertThat(limiter.listActive("expiring-user")).isEmpty()
+        assertThat(redis.hasKey(RedisKeys.session("expiring-user", short.session.sessionId))).isFalse()
+        assertThat(limiter.listActive("user-limit-2")).hasSize(1)
     }
 
     @Test

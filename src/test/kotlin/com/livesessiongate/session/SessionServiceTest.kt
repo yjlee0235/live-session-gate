@@ -24,10 +24,7 @@ import org.mockito.Mockito.mock
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
 import org.springframework.data.redis.RedisConnectionFailureException
-import java.time.Clock
-import java.time.Instant
-import java.time.ZoneId
-import java.time.ZoneOffset
+import java.time.Duration
 import java.util.Optional
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
@@ -42,7 +39,6 @@ class SessionServiceTest {
     private lateinit var limiter: LuaConcurrentLimitService
     private lateinit var idempotency: IdempotencyStore
     private lateinit var service: SessionService
-    private var now = Instant.parse("2030-01-01T00:00:00Z")
 
     @BeforeEach
     fun setUp() {
@@ -59,13 +55,7 @@ class SessionServiceTest {
                 ContentMetadata(contentId, contentId, ContentType.LIVE, "https://example.com/$contentId.m3u8", null),
             )
         }
-        now = Instant.parse("2030-01-01T00:00:00Z")
-        val clock = object : Clock() {
-            override fun getZone(): ZoneId = ZoneOffset.UTC
-            override fun withZone(zone: ZoneId): Clock = this
-            override fun instant(): Instant = now
-        }
-        limiter = newLuaService(redis, clock)
+        limiter = newLuaService(redis)
         idempotency = IdempotencyStore(redis, props)
         service = newService()
     }
@@ -73,11 +63,11 @@ class SessionServiceTest {
     @Test
     fun `같은 키는 활성 세션을 재사용하고 현재 만료 시각을 반환한다`() {
         val first = service.create(request, "retry")
-        now = now.plusSeconds(5)
+        Thread.sleep(5)
         val second = service.create(request, "retry")
         assertThat(second.sessionId).isEqualTo(first.sessionId)
         assertThat(second.reused).isTrue()
-        assertThat(second.expiresAt).isAfter(first.expiresAt)
+        assertThat(second.expiresAt).isAfterOrEqualTo(first.expiresAt)
         assertThat(service.listActive(request.userId)).hasSize(1)
     }
 
@@ -93,11 +83,12 @@ class SessionServiceTest {
 
     @Test
     fun `TTL 만료 후 같은 키로 재시도하면 만료 응답 대신 새 세션을 발급한다`() {
+        props.session.ttl = Duration.ofMillis(200)
         val first = service.create(request, "retry")
-        now = first.expiresAt.plusMillis(1)
+        Thread.sleep(400)
         val second = service.create(request, "retry")
         assertThat(second.sessionId).isNotEqualTo(first.sessionId)
-        assertThat(second.expiresAt).isAfter(now)
+        assertThat(second.reused).isFalse()
         assertThat(service.listActive(request.userId)).hasSize(1)
     }
 

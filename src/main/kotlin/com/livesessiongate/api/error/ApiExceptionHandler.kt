@@ -11,6 +11,7 @@ data class ErrorBody(
     val message: String,
     val limit: Int? = null,
     val activeCount: Int? = null,
+    val reason: String? = null,
 )
 
 @RestControllerAdvice
@@ -24,6 +25,12 @@ class ApiExceptionHandler {
     @ExceptionHandler(IdempotencyConflictException::class)
     fun handleIdempotencyConflict(ex: IdempotencyConflictException): ResponseEntity<ErrorBody> =
         ResponseEntity.status(HttpStatus.CONFLICT).body(ErrorBody(ex.code, ex.message ?: ""))
+
+    @ExceptionHandler(SessionEvictedException::class)
+    fun handleEvicted(ex: SessionEvictedException): ResponseEntity<ErrorBody> =
+        ResponseEntity.status(HttpStatus.GONE).body(
+            ErrorBody(ex.code, ex.message ?: "", reason = ex.reason),
+        )
 
     @ExceptionHandler(AccountNotFoundException::class, ContentNotFoundException::class, SessionNotFoundException::class)
     fun handleNotFound(ex: ApiException): ResponseEntity<ErrorBody> =

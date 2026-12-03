@@ -23,6 +23,14 @@ class ContentNotFoundException(contentId: String) :
 class SessionNotFoundException(sessionId: String) :
     ApiException("SESSION_NOT_FOUND", "세션을 찾을 수 없습니다: $sessionId")
 
+class SessionEvictedException(
+    sessionId: String,
+    val reason: String,
+) : ApiException(
+    code = "SESSION_EVICTED",
+    message = "세션이 강제 종료되어 같은 sessionId로 이어갈 수 없습니다: $sessionId",
+)
+
 class IdempotencyConflictException : ApiException(
     code = "IDEMPOTENCY_KEY_CONFLICT",
     message = "같은 Idempotency-Key를 다른 콘텐츠나 기기 요청에 사용할 수 없습니다.",

@@ -63,7 +63,12 @@ class NaiveConcurrentLimitService(
     override fun release(sessionId: String): ReleaseResult {
         val current = loadSession(sessionId) ?: run {
             // 만료된 메타가 남아 있을 수 있어 키만 보고 지운다.
-            val hash = redis.opsForHash<String, String>().entries(RedisKeys.session(sessionId))
+            val userId = redis.opsForValue().get(RedisKeys.sidIndex(sessionId))
+            val hash = if (userId.isNullOrBlank()) {
+                emptyMap()
+            } else {
+                redis.opsForHash<String, String>().entries(RedisKeys.session(userId, sessionId))
+            }
             if (hash.isEmpty()) return ReleaseResult.NotFound
             deleteSession(hash["userId"] ?: "", sessionId, hash["deviceId"])
             return ReleaseResult.Released(hash["userId"] ?: "", sessionId)
@@ -82,7 +87,7 @@ class NaiveConcurrentLimitService(
     override fun flush(userId: String) {
         val ids = redis.opsForZSet().range(RedisKeys.slots(userId), 0, -1) ?: emptySet()
         ids.forEach { sid ->
-            val deviceId = redis.opsForHash<String, String>().get(RedisKeys.session(sid), "deviceId")
+            val deviceId = redis.opsForHash<String, String>().get(RedisKeys.session(userId, sid), "deviceId")
             deleteSession(userId, sid, deviceId)
         }
         redis.delete(listOf(RedisKeys.slots(userId), RedisKeys.devices(userId)))
@@ -91,8 +96,13 @@ class NaiveConcurrentLimitService(
     private fun writeSession(session: PlaybackSession, ttl: Duration) {
         val ttlMs = ttl.toMillis().coerceAtLeast(1)
         redis.opsForZSet().add(RedisKeys.slots(session.userId), session.sessionId, session.expiresAt.toEpochMilli().toDouble())
+        redis.opsForValue().set(
+            RedisKeys.sidIndex(session.sessionId),
+            session.userId,
+            Duration.ofMillis(ttlMs + 60_000),
+        )
         redis.opsForHash<String, String>().putAll(
-            RedisKeys.session(session.sessionId),
+            RedisKeys.session(session.userId, session.sessionId),
             mapOf(
                 "userId" to session.userId,
                 "deviceId" to session.deviceId,
@@ -101,7 +111,7 @@ class NaiveConcurrentLimitService(
             ),
         )
         redis.opsForHash<String, String>().put(RedisKeys.devices(session.userId), session.deviceId, session.sessionId)
-        redis.expire(RedisKeys.session(session.sessionId), Duration.ofMillis(ttlMs))
+        redis.expire(RedisKeys.session(session.userId, session.sessionId), Duration.ofMillis(ttlMs))
         redis.expire(RedisKeys.slots(session.userId), Duration.ofMillis(ttlMs + 60_000))
         redis.expire(RedisKeys.devices(session.userId), Duration.ofMillis(ttlMs + 60_000))
     }
@@ -116,7 +126,8 @@ class NaiveConcurrentLimitService(
                 }
             }
         }
-        redis.delete(RedisKeys.session(sessionId))
+        redis.delete(RedisKeys.sidIndex(sessionId))
+        if (userId.isNotBlank()) redis.delete(RedisKeys.session(userId, sessionId))
     }
 
     private fun countActive(userId: String): Int =
@@ -127,14 +138,15 @@ class NaiveConcurrentLimitService(
         val expired = redis.opsForZSet().rangeByScore(RedisKeys.slots(userId), Double.NEGATIVE_INFINITY, now.toDouble())
             ?: emptySet()
         expired.forEach { sid ->
-            val deviceId = redis.opsForHash<String, String>().get(RedisKeys.session(sid), "deviceId")
+            val deviceId = redis.opsForHash<String, String>().get(RedisKeys.session(userId, sid), "deviceId")
             deleteSession(userId, sid, deviceId)
         }
         redis.opsForZSet().removeRangeByScore(RedisKeys.slots(userId), Double.NEGATIVE_INFINITY, now.toDouble())
     }
 
     private fun loadSession(sessionId: String): PlaybackSession? {
-        val hash = redis.opsForHash<String, String>().entries(RedisKeys.session(sessionId))
+        val userId = redis.opsForValue().get(RedisKeys.sidIndex(sessionId)) ?: return null
+        val hash = redis.opsForHash<String, String>().entries(RedisKeys.session(userId, sessionId))
         if (hash.isEmpty()) return null
         val expiresAt = hash["expiresAt"]?.toLongOrNull() ?: return null
         if (expiresAt <= clock.millis()) return null

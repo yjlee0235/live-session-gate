@@ -4,19 +4,27 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.github.benmanes.caffeine.cache.Cache
 import com.livesessiongate.domain.ContentMetadata
+import com.livesessiongate.session.RedisKeys
 import org.slf4j.LoggerFactory
 import org.springframework.data.redis.connection.Message
 import org.springframework.data.redis.connection.MessageListener
 import org.springframework.data.redis.connection.SubscriptionListener
 import org.springframework.stereotype.Component
 
-/** Shared messages only evict L1; they never delete L2 or publish again. */
+/** 공유 메시지는 L1만 지운다. L2를 지우거나 다시 발행하지 않아 전파 루프가 없다. */
 @Component
 class ContentCacheInvalidation(
     private val l1: Cache<String, ContentMetadata>,
     private val objectMapper: ObjectMapper,
 ) : MessageListener, SubscriptionListener {
-    data class Event(val contentId: String?)
+    /**
+     * 자기 메시지도 그대로 evict한다. 호출 인스턴스는 이미 로컬 L1을 지웠고, Caffeine invalidate는 멱등이다.
+     */
+    data class Event(
+        val contentId: String? = null,
+        val scope: String? = null,
+        val originInstanceId: String? = null,
+    )
 
     private val log = LoggerFactory.getLogger(javaClass)
     private val monitor = Any()
@@ -41,7 +49,8 @@ class ContentCacheInvalidation(
             log.warn("Ignoring malformed content cache invalidation event", ex)
             return
         }
-        evictLocal(event.contentId)
+        val evictAll = event.scope == "ALL" || event.contentId == null
+        evictLocal(if (evictAll) null else event.contentId)
     }
 
     override fun onChannelSubscribed(channel: ByteArray, count: Long) {
@@ -52,6 +61,6 @@ class ContentCacheInvalidation(
     }
 
     companion object {
-        const val CHANNEL = "csl:cache:content:invalidate"
+        const val CHANNEL = RedisKeys.CACHE_INVALIDATE_CHANNEL
     }
 }
