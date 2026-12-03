@@ -88,11 +88,15 @@ flowchart LR
 
 Lua 스크립트는 만료 슬롯 정리, 같은 기기 재사용, 한도 검사, 슬롯 추가를 한 번에 처리합니다. Redis 장애 시 세션 발급은 HTTP 503으로 거절합니다. 하트비트는 TTL을 연장하고 종료는 슬롯을 반환합니다.
 
-single-flight와 L1은 **앱 프로세스 단위**입니다. 여러 앱 인스턴스 사이의 원본 조회 중복까지 막는 분산 single-flight는 구현하지 않았습니다. Redis Lua는 단일 Redis 서버 기준이며 Redis Cluster 지원은 검증하지 않았습니다.
+single-flight와 L1은 **앱 프로세스 단위**입니다. 여러 앱 인스턴스 사이의 원본 조회 중복까지 막는 분산 single-flight는 구현하지 않았습니다. Caffeine `maximumSize` 퇴출은 W-TinyLFU이고, LRU라는 말은 동시시청 한도가 가득할 때의 세션 정책에만 씁니다.
+
+동시시청 기본 정책은 `reject`입니다. `app.session.full-limit-policy=evict-lru`이면 한도가 가득할 때 activity ZSET에서 last-heartbeat가 가장 오래된 세션을 acquire Lua 안에서 내보내고 새 세션을 발급합니다. 밀려난 세션의 다음 heartbeat는 410 `SESSION_EVICTED`입니다. 발급 응답의 `evictedSessionId`와 채널 `csl:session:evicted`로도 알립니다. SSE는 넣지 않았습니다. 클라이언트는 이미 LIVE 10초·VOD 20초마다 heartbeat를 보내고, 알림이 유실되어도 tombstone이 410을 보정합니다.
+
+사용자 세션 키는 `csl:user:{userId}:slots|devices|activity|session:{sessionId}` hash tag로 같은 슬롯에 있습니다. `csl:sid:{sessionId}` 인덱스는 Java에서만 다룹니다. 만료 ID를 미리 모르는 정리는 스크립트 안에서 같은 hash tag 키를 조립하므로, Cluster가 KEYS 선언을 엄격히 요구하면 회색 지대입니다. 로컬 기본 구성은 단일 Redis이고 Cluster는 띄우지 않습니다. 키 스키마가 바뀌었으므로 기존 세션은 무효입니다. Lua의 현재 시각은 Redis `TIME`입니다. `flush`와 `pruneExpired`는 Lua로 원자화했고, sid 인덱스 삭제만 Java가 이어서 합니다. 세션 generation은 넣지 않았습니다. 늦은 heartbeat가 이미 잃은 세션을 덮지 못하게 하는 후속입니다.
 
 ## 공유 캐시와 인스턴스 간 L1 무효화
 
-Redis L2가 모든 앱 인스턴스가 사용하는 **global cache**입니다. 별도 캐시 서버를 추가하지 않습니다. 각 앱은 자신의 Caffeine L1을 유지하며, 같은 Redis의 `csl:cache:content:invalidate` 채널을 구독합니다.
+Redis L2가 모든 앱 인스턴스가 사용하는 **global cache**입니다. 별도 캐시 서버를 추가하지 않습니다. 각 앱은 자신의 Caffeine L1을 유지하며, 같은 Redis의 `csl:cache:invalidate` 채널을 구독합니다. `app.cache.l1-pubsub-invalidation-enabled=false`이면 발행과 구독을 끄고, 호출된 인스턴스의 L1과 공유 L2만 지웁니다.
 
 ```mermaid
 flowchart TB
@@ -108,16 +112,17 @@ flowchart TB
   l1b --> next
 ```
 
-- 기존 개별 무효화 API는 모든 구독 앱의 해당 L1을, 전체 무효화 API는 모든 L1을 비웁니다. 메시지 예시는 `{"contentId":"live-kickoff"}`이며 `{"contentId":null}`은 전체 제거입니다.
+- 순서는 공유 revision 변경, L2 삭제, `PUBLISH`, 그리고 호출 인스턴스의 L1 즉시 제거입니다. 로컬 L1은 구독 왕복을 기다리지 않습니다. 다른 인스턴스는 메시지를 받은 뒤 자기 L1만 지웁니다.
+- 메시지 예시는 `{"contentId":"live-kickoff","scope":"ONE","originInstanceId":"..."}`입니다. `scope=ALL`이면 `contentId`는 null이고 구독 앱의 L1 전체를 비웁니다.
 - 수신자는 **자기 L1만 제거**합니다. Redis 삭제나 재발행을 하지 않아 전파 루프가 생기지 않습니다.
 - prewarm은 먼저 무효화를 전파하고 원본을 다시 조회해 L2/L1을 채웁니다. 다른 앱은 다음 조회에서 갱신된 L2를 사용합니다.
 - L1 미스 시 공유 revision과 로컬 generation을 캡처합니다. 로더 완료 후 Lua에서 revision이 같을 때만 L2에 저장하고, 로컬 generation도 같을 때만 L1에 저장합니다. 무효화 전에 시작된 조회가 오래된 값을 재삽입하는 것을 막습니다.
 - single-flight 키에도 revision/generation을 포함하므로 무효화 이후의 요청이 이전 조회에 합쳐지지 않습니다. 공유 revision은 모든 콘텐츠에 공통이어서 다른 키의 무효화도 진행 중인 저장을 취소할 수 있습니다. 이미 캐시된 다른 키는 유지됩니다.
 - 구독이 성립할 때마다 L1 전체를 비웁니다. 초기 구독뿐 아니라 연결 복구·재구독에도 적용해 끊긴 동안 놓친 이벤트를 보완합니다.
 
-Pub/Sub 전파는 **비동기이며 메시지를 영속 보관·재전송하지 않습니다**. 이벤트가 처리되기 전이나 구독이 끊긴 동안에는 기존 L1을 반환할 수 있습니다. 재구독 시 초기화와 기존 TTL이 복구 수단이며, 모든 응답의 강한 일관성을 보장하지는 않습니다. 이미 진행 중인 요청은 이전 값을 반환할 수 있지만 무효화 이후 캐시에 다시 저장하지는 않습니다.
+Pub/Sub 전파는 **비동기이며 메시지를 영속 보관·재전송하지 않습니다** (at-most-once). 이벤트가 처리되기 전이나 구독이 끊긴 동안에는 기존 L1을 반환할 수 있습니다. 구독이 성립할 때 L1 전체를 비우는 것은 `RedisMessageListenerContainer`의 재구독에 맡기고, 재연결 루프를 따로 짜지 않습니다. 놓친 메시지의 stale 상한은 `app.cache.l1-ttl`(기본 2초)입니다. L2는 LIVE 8초, VOD 30초입니다. L1 hit마다 Redis revision을 다시 읽지는 않습니다. 저장 시점의 공유 revision이 달라진 값은 L1·L2에 다시 넣지 않습니다.
 
-DB 직접 수정, Redis 직접 DEL/만료는 이 앱의 이벤트를 발행하지 않습니다. 콘텐츠 변경 후에는 반드시 앱의 무효화 또는 prewarm 경로를 호출합니다. 기본 L1 TTL은 45초이고 L2 TTL은 LIVE 8초/VOD 30초에 지터를 적용하므로 L2 만료만으로 L1이 즉시 제거되지는 않습니다.
+DB 직접 수정, Redis 직접 DEL/만료는 이 앱의 이벤트를 발행하지 않습니다. 콘텐츠 변경 후에는 반드시 앱의 무효화 또는 prewarm 경로를 호출합니다. L2가 먼저 만료돼도 L1은 자기 TTL까지 남을 수 있습니다.
 
 전체 제거는 작은 로컬 실험을 위해 Lua 내부에서 `csl:content:*`를 `KEYS`로 열거합니다. 데이터가 많으면 Redis를 막으므로 운영 규모에서는 네임스페이스 세대 전환 같은 방식이 필요합니다. 이 구현 역시 단일 Redis 기준이며 Redis Cluster는 지원 대상으로 검증하지 않았습니다.
 
@@ -131,6 +136,23 @@ cd live-session-gate
 docker compose up -d mysql redis
 ./gradlew bootRun
 ```
+
+같은 MySQL·Redis를 보고 포트만 다르게 두 인스턴스를 띄울 수 있습니다. Compose의 `app` 서비스는 8080 하나라 호스트에서 실행합니다.
+
+```bash
+docker compose up -d mysql redis
+SERVER_PORT=8080 ./gradlew bootRun
+# 다른 터미널
+SERVER_PORT=8081 ./gradlew bootRun
+
+curl -s http://localhost:8080/v1/contents/live-kickoff >/dev/null
+curl -s http://localhost:8081/v1/contents/live-kickoff >/dev/null
+curl -s -X POST 'http://localhost:8080/v1/admin/cache/invalidate?contentId=live-kickoff'
+curl -s http://localhost:8081/v1/contents/live-kickoff
+curl -s http://localhost:8081/v1/admin/stats
+```
+
+B의 L1이 비워졌다면 원본 조회 지연(기본 80ms)이 한 번 보이거나, B의 `dbQueries` / `l1Misses`가 늘어납니다. 현재 정책은 `GET /`의 `fullLimitPolicy`로 확인합니다.
 
 전체 앱을 컨테이너로 실행할 수도 있습니다.
 
@@ -223,9 +245,9 @@ CPU 한도는 CPU 시간 상한이며 성능을 동일하게 만드는 예약이
 
 | 메서드 | 경로 | 동작 |
 |---|---|---|
-| POST | `/v1/sessions` | `userId`, `contentId`, `deviceId`로 발급. 신규 201, 재사용 200, 한도 초과 409 |
-| POST | `/v1/sessions/{id}/heartbeat` | TTL 연장. 선택 본문 `positionMs`는 응답에만 반영 |
-| DELETE | `/v1/sessions/{id}` | 슬롯 반환 |
+| POST | `/v1/sessions` | `userId`, `contentId`, `deviceId`로 발급. 신규 201, 재사용 200, 한도 초과 409. `evict-lru`면 201 본문에 `evictedSessionId`, `evictedDeviceId` |
+| POST | `/v1/sessions/{id}/heartbeat` | TTL 연장. 선택 본문 `positionMs`는 응답에만 반영. 밀려난 세션은 410 `SESSION_EVICTED` |
+| DELETE | `/v1/sessions/{id}` | 슬롯 반환. 이미 밀려난 세션은 204 |
 | GET | `/v1/contents/{id}` | 캐시를 통한 콘텐츠 메타 조회 |
 | GET | `/v1/admin/stats` | 설정 플래그, DB 조회 수, 캐시 hit/miss, 발급 카운트 |
 | GET / DELETE | `/v1/admin/sessions?userId=` | 활성 세션 조회 / 초기화 |
@@ -246,7 +268,7 @@ CPU 한도는 CPU 시간 상한이며 성능을 동일하게 만드는 예약이
 
 통합 테스트에 Docker가 필요합니다. MySQL은 Testcontainers로 시작합니다. Redis 테스트는 Testcontainers 또는 별도로 시작한 임시 `redis-server`를 사용하며 기존 localhost Redis 데이터를 사용하지 않습니다.
 
-주요 검증은 한도보다 많은 동시 요청, 기기 재사용, TTL 만료, 하트비트/종료, 멱등성 충돌·재시도, Redis 장애 응답, 캐시 미스 병합·무효화·pre-warm입니다. `naive` 테스트는 의도적으로 한도 초과를 재현합니다.
+주요 검증은 한도보다 많은 동시 요청, 기기 재사용, TTL 만료, 하트비트/종료, 멱등성 충돌·재시도, Redis 장애 응답, 캐시 미스 병합·무효화·pre-warm, 두 캐시의 L1 Pub/Sub, LRU 퇴출 순서와 410입니다. 기본 정책 `reject`의 409는 그대로입니다. `naive` 테스트는 의도적으로 한도 초과를 재현합니다.
 
 코드를 변경한 뒤 로컬에서 위 명령으로 테스트와 빌드를 확인합니다.
 
@@ -263,7 +285,7 @@ CPU 한도는 CPU 시간 상한이며 성능을 동일하게 만드는 예약이
 ./gradlew bootRun --args='--spring.profiles.active=cache-protected'
 ```
 
-개별 캐시 기법은 `APP_CACHE_L1_ENABLED`, `APP_CACHE_SINGLE_FLIGHT_ENABLED`, `APP_CACHE_TTL_JITTER_ENABLED`로 제어합니다. `VIRTUAL_THREADS=true`는 선택 사항입니다. 원본 조회의 인위 지연은 `app.cache.db-query-delay`로 조절합니다.
+개별 캐시 기법은 `APP_CACHE_L1_ENABLED`, `APP_CACHE_SINGLE_FLIGHT_ENABLED`, `APP_CACHE_TTL_JITTER_ENABLED`, `APP_CACHE_L1_PUBSUB_INVALIDATION_ENABLED`로 제어합니다. 세션 정책은 `APP_SESSION_FULL_LIMIT_POLICY=reject` 또는 `evict-lru`입니다. `VIRTUAL_THREADS=true`는 선택 사항입니다. 원본 조회의 인위 지연은 `app.cache.db-query-delay`로 조절합니다.
 
 기존에 실행한 앱에서 수동으로 실험하려면 호스트에 k6를 설치한 뒤 아래 명령을 사용합니다. 위 전용 스크립트는 이 설치가 필요하지 않습니다.
 
@@ -279,3 +301,16 @@ k6 run -e RATE=80 -e DURATION=15s -e PREWARM=true -e INVALIDATE=false k6/cache-s
 세션 스크립트는 실행마다 새로운 기기·멱등성 키를 사용합니다. 캐시 스크립트의 `compact` 결과는 콘텐츠 요청만으로 p95/p99·RPS·에러율을 집계하고 준비 단계 이후 DB 조회 증가량을 기록합니다. 원자료 JSON은 `metrics-raw/`에 저장하며 다음 실행에서 같은 이름을 덮어쓰므로 비교 전에 별도 보관합니다.
 
 측정값은 **로컬 부하 테스트**로만 해석합니다. 비교 시 커밋·기기·프로필·플래그·요청 수를 함께 기록하고, 워밍업 후 같은 조건을 3회 측정해 중앙값을 사용합니다. p95/p99 비교는 요청이 1,000건 이상일 때만 사용합니다. 아직 수행하지 않은 성능 비교 수치는 기재하지 않습니다.
+
+인스턴스 두 대 L1 무효화는 `k6/l1-pubsub-invalidation.js`로, A(`ORIGIN_URL`, 기본 8080)에서 invalidate한 뒤 B(`BASE_URL`, 기본 8081)를 조회합니다. evict-lru는 `k6/session-evict-lru.js`로, 앱 정책이 `evict-lru`일 때만 실행합니다. 칸은 실측 후에만 채웁니다.
+
+| 조건 | 인스턴스 수 | RPS | 지속 시간 | 요청 수 | B L1 miss | B DB 조회 수 | p95 (ms, k6) | 비고 |
+|---|---|---|---|---|---|---|---|---|
+| Pub/Sub off, A에서 invalidate 후 B 조회 | 2 | ○ | ○ | ○ | ○ | ○ | ○ | 로컬 부하 테스트 |
+| Pub/Sub on, 동일 시나리오 | 2 | ○ | ○ | ○ | ○ | ○ | ○ | 로컬 부하 테스트 |
+
+| 조건 | 계정 한도 | 동시 요청 수 | 승인 | 거절(409) | 활성 세션 | 한도 초과 발급 수 | evicted heartbeat(410) |
+|---|---|---|---|---|---|---|---|
+| Lua + reject | 2 | 20 | ○ | ○ | ○ | ○ | ○ |
+| Lua + evict-lru | 2 | 20 | ○ | ○ | ○ | ○ | ○ |
+| Lua + evict-lru | 4 | ○ | ○ | ○ | ○ | ○ | ○ |
