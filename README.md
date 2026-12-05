@@ -55,7 +55,7 @@
 
 ## 2. 아키텍처
 
-### AS-IS: 현재 구현 — Control Plane
+### AS-IS | 현재 구현 · Control Plane
 
 클라이언트 요청은 Media API에서 동시시청 한도 검증과 콘텐츠 메타 조회를 수행합니다. Caffeine L1과 Single-Flight는 앱 프로세스 단위로 동작하며, Redis는 단일 서버 기준입니다.
 
@@ -86,7 +86,7 @@ flowchart LR
   prom --> grafana
 ```
 
-### TO-BE: 미디어 전송 및 DRM 확장 경계 — 미구현 개념도
+### TO-BE | 미디어 전송 및 DRM 확장 경계 · 미구현 개념도
 
 실제 스트리밍 서비스로 확장할 경우 Media API는 재생 정책 검증과 재생 URL·인증 토큰 발급만 담당하고, 대역폭이 큰 HLS/DASH 매니페스트·세그먼트 전송([CloudFront 가이드](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/on-demand-streaming-video.html))과 DRM 라이선스 발급([Widevine 개요](https://developers.google.com/widevine/drm/overview))은 별도 Data Plane으로 분리합니다.
 
