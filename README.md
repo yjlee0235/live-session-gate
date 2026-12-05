@@ -2,13 +2,13 @@
 
 대규모 라이브 스트리밍 시작 시점의 Burst 트래픽 환경에서 발생하는 **동시시청 한도 정합성 붕괴**, **캐시 스탬피드**, **다중 인스턴스 L1 캐시 불일치**를 재현하고, 방어 아키텍처를 정량적으로 검증하는 프로젝트입니다.
 
-> **범위 안내**: 미디어 서비스의 **Control Plane**—동시시청 세션 발급·유지·해제와 콘텐츠 메타데이터 조회—에 집중합니다. 매니페스트 URL은 스텁이며 영상 스트림 전송·DRM 라이선스·사용자 인증 및 인가는 구현 범위에서 제외합니다.
+> **범위 안내**: 미디어 서비스의 **재생 제어 영역**—동시시청 세션 발급·유지·해제와 콘텐츠 메타데이터 조회—에 집중합니다. 매니페스트 URL은 스텁이며 영상 스트림 전송·DRM 라이선스·사용자 인증 및 인가는 구현 범위에서 제외합니다.
 
 ---
 
 ## 1. 문제 정의 및 실험 설계
 
-라이브 방송 시작 직전 트래픽이 일시에 몰리면 Control Plane에서 세 가지 동시성·성능 문제가 집중적으로 발생합니다. 이 프로젝트는 각 문제에 대해 대조군 `naive`와 방어 구현 `protected`를 전환 가능하게 구성해 현상을 재현하고 검증합니다.
+라이브 방송 시작 직전 트래픽이 일시에 몰리면 재생 제어 경로에서 세 가지 동시성·성능 문제가 집중적으로 발생합니다. 이 프로젝트는 각 문제에 대해 대조군 `naive`와 방어 구현 `protected`를 전환 가능하게 구성해 현상을 재현하고 검증합니다.
 
 ### 실험 1. 동시시청 한도 초과 발급
 - **문제**: 애플리케이션 레벨 `GET → 한도 검사 → SET`의 비원자적 Check-Then-Act 경쟁 조건으로 동시 요청 시 한도 초과 발급 발생
@@ -55,7 +55,7 @@
 
 ## 2. 아키텍처
 
-### AS-IS | 현재 구현 · Control Plane
+### AS-IS | 현재 구현 · 재생 제어 경로
 
 클라이언트 요청은 Media API에서 동시시청 한도 검증과 콘텐츠 메타 조회를 수행합니다. Caffeine L1과 Single-Flight는 앱 프로세스 단위로 동작하며, Redis는 단일 서버 기준입니다.
 
@@ -88,18 +88,18 @@ flowchart LR
 
 ### TO-BE | 미디어 전송 및 DRM 확장 경계 · 미구현 개념도
 
-실제 스트리밍 서비스로 확장할 경우 Media API는 재생 정책 검증과 재생 URL·인증 토큰 발급만 담당하고, 대역폭이 큰 HLS/DASH 매니페스트·세그먼트 전송([CloudFront 가이드](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/on-demand-streaming-video.html))과 DRM 라이선스 발급([Widevine 개요](https://developers.google.com/widevine/drm/overview))은 별도 Data Plane으로 분리합니다.
+실제 스트리밍 서비스로 확장할 경우 Media API는 재생 정책 검증과 재생 URL·인증 토큰 발급만 담당하고, 대역폭이 큰 HLS/DASH 매니페스트·세그먼트 전송([CloudFront 가이드](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/on-demand-streaming-video.html))과 DRM 라이선스 발급([Widevine 개요](https://developers.google.com/widevine/drm/overview))은 별도 미디어 전달 경로로 분리합니다.
 
 ```mermaid
 flowchart LR
   player["플레이어"]
 
-  subgraph control ["Control Plane"]
+  subgraph control ["재생 제어"]
     api["Media API<br/>계정 · 이용권 · 재생 정책 · 세션"]
     store[("계정 · 이용권 · 세션 저장소")]
   end
 
-  subgraph delivery ["Data Plane"]
+  subgraph delivery ["미디어 전달"]
     cdn["CDN"]
     origin["미디어 오리진 · 패키저"]
   end

@@ -143,4 +143,4 @@
    python3 scripts/load-test.py cache --mode naive
    ```
 3. **Pub/Sub 변경 이후 부하 재측정 미수행**: 3장의 k6 부하 수치는 2026-11-29 Redis Pub/Sub 기반 L1 무효화 기능 추가 이전 커밋의 기록입니다. Pub/Sub 전파 지연 SLA나 다중 HTTP 서버 간 실부하 검증은 현재 범위에 포함하지 않습니다.
-4. **단일 Redis 및 Control Plane 한정**: Redis Lua 스크립트와 Pub/Sub은 단일 Redis 서버 기준이며 Redis Cluster 동작은 검증하지 않았습니다. Media API Control Plane만 검증했으며 실제 HLS/DASH 미디어 전송과 DRM 라이선스·재생 품질 지표는 범위 밖입니다.
+4. **단일 Redis 및 재생 제어 경로 한정**: Redis Lua 스크립트와 Pub/Sub은 단일 Redis 서버 기준이며 Redis Cluster 동작은 검증하지 않았습니다. Media API의 재생 제어 경로만 검증했으며 실제 HLS/DASH 미디어 전송과 DRM 라이선스·재생 품질 지표는 범위 밖입니다.
