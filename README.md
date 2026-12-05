@@ -1,19 +1,63 @@
 # live-session-gate
 
-라이브 재생 시작 시 몰리는 요청에서 **동시시청 한도 정합성**과 **캐시 스탬피드**를 재현하고 비교하는 Kotlin/Spring Boot 프로젝트입니다.
+대규모 라이브 스트리밍 시작 시점의 Burst 트래픽 환경에서 발생하는 **동시시청 한도 정합성 붕괴**, **캐시 스탬피드**, **다중 인스턴스 L1 캐시 불일치**를 재현하고, 방어 아키텍처를 정량적으로 검증하는 프로젝트입니다.
 
-- 동시시청 제한: Redis Lua의 원자적 처리와 비원자적 check-then-act 구현 비교
-- 콘텐츠 메타: Caffeine L1 + 공유 Redis L2, single-flight, TTL 지터, pre-warm 비교
-- 캐시 무효화: Redis Pub/Sub으로 각 앱의 Caffeine eviction 전파, 조회 중 무효화 경쟁 방어
-- 검증: 실제 Redis/MySQL 통합 테스트, k6 부하 스크립트, Prometheus/Grafana
+> **범위 안내**: 미디어 서비스의 **Control Plane**—동시시청 세션 발급·유지·해제와 콘텐츠 메타데이터 조회—에 집중합니다. 매니페스트 URL은 스텁이며 영상 스트림 전송·DRM 라이선스·사용자 인증 및 인가는 구현 범위에서 제외합니다.
 
-영상 전송·DRM을 구현하지 않으며, 관리 API와 시드 계정은 로컬 실험용입니다. 사용자 인증·권한 검사는 구현 범위에 포함하지 않습니다.
+---
 
-## 아키텍처
+## 1. 문제 정의 및 실험 설계
 
-### AS IS 현재 구현
+라이브 방송 시작 직전 트래픽이 일시에 몰리면 Control Plane에서 세 가지 동시성·성능 문제가 집중적으로 발생합니다. 이 프로젝트는 각 문제에 대해 대조군 `naive`와 방어 구현 `protected`를 전환 가능하게 구성해 현상을 재현하고 검증합니다.
 
-재생 제어만 담당합니다. 매니페스트 URL은 스텁이며 영상 바이트와 DRM 라이선스는 나가지 않습니다. 앱이 여러 대여도 L1과 single-flight는 프로세스 안에서만 동작하고, Redis는 단일 서버 기준입니다.
+### 실험 1. 동시시청 한도 초과 발급
+- **문제**: 애플리케이션 레벨 `GET → 한도 검사 → SET`의 비원자적 Check-Then-Act 경쟁 조건으로 동시 요청 시 한도 초과 발급 발생
+- **가설**: 만료 정리·기기 재사용·한도 검사·슬롯 등록을 Redis Lua 단일 스크립트로 원자 실행하면, 동시 요청이 몰려도 초과 발급 `0건`을 보장할 수 있다
+- **방어 아키텍처**:
+  - Redis Lua 기반 원자적 슬롯 할당 (`ZSET` + `HASH`)
+  - `Idempotency-Key` 기반 요청 멱등성 보장
+  - Redis 장애 시 Fail-Closed `503` 차단
+- **검증 방법**: `limiter=naive` (20ms 인위 지연) vs. `limiter=lua` — k6 동시 요청 레이스 (`VUS=20`, 한도 `2`)
+
+### 실험 2. 콘텐츠 메타 캐시 스탬피드
+- **문제**: 인기 라이브 핫키 `live-kickoff`의 동시 만료·콜드 스타트 시 대량 미스가 원본 DB로 직행해 지연 폭증과 DB 과부하 유발
+- **가설**: L1/L2 2계층 캐시에 프로세스 내 Single-Flight와 TTL 지터를 결합하면, 캐시 무효화 직후 스파이크 부하에서도 원본 DB 조회를 1회로 억제하고 꼬리 지연을 안정화할 수 있다
+- **방어 아키텍처**:
+  - 2계층 캐시: Caffeine L1 + 공유 Redis L2
+  - 프로세스 내 Single-Flight로 동시 미스 요청 병합
+  - L2 TTL 지터 ±30%로 동시 만료 분산
+  - 방송 전 Pre-warming으로 콜드 스타트 미스 제거
+- **검증 방법**: `cache-naive` (L2 단독·고정 TTL) vs. `cache-protected` — k6 고정 RPS 스파이크 (`80 RPS × 15s`, DB 지연 `80ms`)
+
+### 실험 3. 다중 인스턴스 L1 캐시 불일치
+- **문제**: 로컬 L1 캐시가 타 인스턴스의 무효화·갱신을 인지하지 못하거나, 진행 중이던 구 로더가 무효화 직후 구 데이터를 캐시에 다시 덮어쓰는 경쟁 발생
+- **가설**: Redis Pub/Sub 무효화 전파에 공유 `revision`·로컬 `generation` 버전 검증을 결합하면, 동시 무효화 경쟁과 네트워크 단절 상황에서도 구 데이터 재삽입과 L1 불일치를 차단할 수 있다
+- **방어 아키텍처**:
+  - Redis Pub/Sub 기반 인스턴스 간 L1 무효화 전파
+  - 공유 `revision`·로컬 `generation` 버전 검증으로 구 데이터 재삽입 차단
+  - Pub/Sub 재구독 시 L1 전체 초기화로 단절 구간 이벤트 누락 복구
+- **검증 방법**: 다중 인스턴스 모사 통합 테스트 (`CountDownLatch` 기반 결정적 경쟁 제어, 6개 시나리오)
+
+### 핵심 검증 결과 요약
+
+자원 상한—App `2 vCPU / 1 GiB`, MySQL `1 vCPU / 1 GiB`, Redis `0.5 vCPU / 256 MiB`—을 격리한 로컬 Docker 환경(Apple M4 Pro)에서 실측한 핵심 결과입니다. 상세 조건과 회차별 수치, 해석상 한계는 **[실험 및 검증 리포트](docs/verification.md)**와 **[벤치마크 원자료](docs/benchmarks/2026-11-28-validation.json)**에서 확인할 수 있습니다.
+
+| 검증 영역 | 실험 조건 | 관측 결과 | 상세 링크 |
+|---|---|---|---|
+| **회귀·통합 테스트** | 실제 MySQL 8.4 / Redis 7.4, Testcontainers | **36 / 36 통과** — 실패·스킵 0, Pub/Sub L1 경쟁 시나리오 6종 포함 | [2. 기능 정합성 테스트](docs/verification.md#2-기능-정합성-및-회귀-테스트) |
+| **동시시청 한도 레이스** | 한도 `2` 계정, 20개 기기 동시 요청, `VUS=20` | **Lua**: 3회 모두 승인 `2` · 거절 `18` · **초과 발급 `0`**<br>**Naive 분기 확인**: 승인 `20` · **초과 발급 `18`** 재현 | [3.1 동시시청 한도 경쟁 실험](docs/verification.md#31-동시시청-한도-경쟁-실험) |
+| **보호 캐시 스파이크** | 직전 캐시 무효화 후 `80 RPS × 15s`, 10s 워밍업, 3회 중앙값, DB 지연 `80ms` | 요청 `1,201건` · 달성 `80.06 RPS` · **p95 `2.70 ms`** · **p99 `6.12 ms`** · 오류 `0%` · **부하 구간 DB 조회 `1회`** (차단율 99.92%) | [3.2 콘텐츠 메타 캐시 스파이크 실험](docs/verification.md#32-콘텐츠-메타-캐시-스파이크-실험) |
+| **하네스 장애·정리** | 측정 중 실험용 `app` 컨테이너 강제 중지 | `exit 1` · `success: false` 감지, 전용 컨테이너·볼륨·잠금 `0` 잔류 | [3.3 장애 주입 및 정리 경로 검증](docs/verification.md#33-장애-주입-및-정리-경로-검증) |
+
+> **해석 주의**: `cache --mode naive`와 `--prewarm` 분기는 동작 확인용 짧은 구간 `20 RPS × 3s` 1회로만 실행되어 표본 60~61건이 1,000건 미만이므로, 위 `80 RPS × 15s` 보호 캐시 중앙값과 직접 성능 비교하지 않습니다. 동일 조건 A/B 비교 절차와 검증 경계는 [4. 검증 범위 및 해석상 한계](docs/verification.md#4-검증-범위-및-해석상-한계)에 명시했습니다.
+
+---
+
+## 2. 아키텍처
+
+### AS-IS: 현재 구현 — Control Plane
+
+클라이언트 요청은 Media API에서 동시시청 한도 검증과 콘텐츠 메타 조회를 수행합니다. Caffeine L1과 Single-Flight는 앱 프로세스 단위로 동작하며, Redis는 단일 서버 기준입니다.
 
 ```mermaid
 flowchart LR
@@ -25,39 +69,37 @@ flowchart LR
     l1["Caffeine L1<br/>앱 프로세스 단위"]
   end
 
-  mysql[("MySQL<br/>계정 · 이용권 · 콘텐츠")]
-  redis[("Redis<br/>세션 Lua · 멱등성 · 공유 L2")]
+  mysql[("MySQL 8.4<br/>계정 · 이용권 · 콘텐츠")]
+  redis[("Redis 7.4<br/>세션 Lua · 멱등성 · 공유 L2 · Pub/Sub")]
   prom["Prometheus"]
   grafana["Grafana"]
 
   client --> session
   client --> meta
-  session -->|"계정 · 한도"| mysql
-  session -->|"원자적 슬롯"| redis
+  session -->|"계정 · 이용권 한도"| mysql
+  session -->|"원자적 슬롯 제어"| redis
   meta --> l1
   l1 -->|"L1 미스"| redis
-  meta -->|"L2 미스. 앱이 MySQL 조회"| mysql
+  meta -->|"L2 미스 · Single-Flight"| mysql
   session -->|"/actuator/prometheus"| prom
   meta --> prom
   prom --> grafana
 ```
 
-공유 L2에 값이 없을 때 앱이 MySQL에서 원본을 조회합니다. 인스턴스 사이 L1 무효화는 [공유 캐시와 인스턴스 간 L1 무효화](#공유-캐시와-인스턴스-간-l1-무효화)에, 이 구성을 띄우는 검증 환경은 [부하 테스트 아키텍처](#부하-테스트-아키텍처)에 그렸습니다.
+### TO-BE: 미디어 전송 및 DRM 확장 경계 — 미구현 개념도
 
-### TO BE 영상과 DRM 연동
-
-아래는 실제 재생과 라이선스를 붙일 때의 개념도입니다. **아직 구현하지 않았습니다.** Media API는 재생 URL과 인증 정보만 돌려주고, 매니페스트·세그먼트와 DRM 라이선스는 그 바깥 경로로 둡니다.
+실제 스트리밍 서비스로 확장할 경우 Media API는 재생 정책 검증과 재생 URL·인증 토큰 발급만 담당하고, 대역폭이 큰 HLS/DASH 매니페스트·세그먼트 전송([CloudFront 가이드](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/on-demand-streaming-video.html))과 DRM 라이선스 발급([Widevine 개요](https://developers.google.com/widevine/drm/overview))은 별도 Data Plane으로 분리합니다.
 
 ```mermaid
 flowchart LR
   player["플레이어"]
 
-  subgraph control ["재생 제어"]
+  subgraph control ["Control Plane"]
     api["Media API<br/>계정 · 이용권 · 재생 정책 · 세션"]
     store[("계정 · 이용권 · 세션 저장소")]
   end
 
-  subgraph delivery ["미디어 전달"]
+  subgraph delivery ["Data Plane"]
     cdn["CDN"]
     origin["미디어 오리진 · 패키저"]
   end
@@ -76,31 +118,121 @@ flowchart LR
   proxy --> drm
 ```
 
-측정해야 할 항목은 [부하 테스트 아키텍처](#부하-테스트-아키텍처)의 확장 설명을 따릅니다. 재생 시작·끊김·복호화는 이 HTTP 테스트만으로 확인하지 않습니다.
+> 확장 시에는 Media API 지표 외에 CDN 캐시 적중률·오리진 부하, DRM 라이선스 발급·갱신·거절, 실제 플레이어 기기의 재생 시작 시간·버퍼링·복호화 성공률을 별도로 측정해야 합니다.
 
-## 기술 구성
+### 기술 스택
 
-- 언어·빌드: JDK 21, Kotlin 2.1.21, Spring Boot 3.5.16 MVC, Gradle 8.14.3
-- 데이터: Redis 7.4, MySQL 8.4, Caffeine
-- 검증: Testcontainers, k6
+- **Application**: JDK 21, Kotlin 2.1.21, Spring Boot 3.5.16 MVC, Gradle 8.14.3
+- **Storage & Cache**: MySQL 8.4 + Flyway, Redis 7.4 (Lettuce · Lua · Pub/Sub), Caffeine L1
+- **Verification & Observability**: Testcontainers, Grafana k6 2.4.0, Micrometer / Prometheus / Grafana
 
-요청 경로는 위의 AS IS 그림과 같습니다. 세션은 Redis Lua로, 콘텐츠 메타는 Caffeine L1 → Redis L2 → MySQL로 내려가며 키 단위 single-flight와 TTL 지터를 탑니다. 메트릭은 `/actuator/prometheus`에서 Prometheus를 거쳐 Grafana로 갑니다.
+---
 
-Lua 스크립트는 만료 슬롯 정리, 같은 기기 재사용, 한도 검사, 슬롯 추가를 한 번에 처리합니다. Redis 장애 시 세션 발급은 HTTP 503으로 거절합니다. 하트비트는 TTL을 연장하고 종료는 슬롯을 반환합니다.
+## 3. 핵심 메커니즘 및 실험 원리
 
-single-flight와 L1은 **앱 프로세스 단위**입니다. 여러 앱 인스턴스 사이의 원본 조회 중복까지 막는 분산 single-flight는 구현하지 않았습니다. Redis Lua는 단일 Redis 서버 기준이며 Redis Cluster 지원은 검증하지 않았습니다.
+### 3.1 동시시청 한도 제어 — Check-Then-Act 경쟁 조건 vs. Redis Lua 원자화
 
-## 공유 캐시와 인스턴스 간 L1 무효화
+**문제 상황**: 한도가 `2`인 계정에 20개 기기가 동시에 재생을 요청할 때, 애플리케이션이 Redis에서 현재 활성 세션 수를 읽고(`ZCARD`) 한도 미만이면 등록하는(`ZADD`) 2단계 Check-Then-Act 구조에서는 여러 요청이 동시에 한도 검사를 통과해 초과 발급이 발생합니다.
 
-Redis L2가 모든 앱 인스턴스가 사용하는 **global cache**입니다. 별도 캐시 서버를 추가하지 않습니다. 각 앱은 자신의 Caffeine L1을 유지하며, 같은 Redis의 `csl:cache:content:invalidate` 채널을 구독합니다.
+**해결 방식**:
+- **Redis 자료구조**:
+  - `ZSET` `csl:user:{userId}:slots` — 사용자별 활성 슬롯 (score = 만료 시각 ms)
+  - `HASH` `csl:user:{userId}:devices` — 기기별 세션 매핑
+  - `HASH` `csl:session:{sessionId}` — 세션 메타데이터
+- **단일 스크립트 원자 실행 (`acquire.lua`)**: 별도 분산 락 없이 Redis 싱글 스레드에서 아래 4단계를 한 번에 실행합니다.
+  1. 만료 슬롯 정리 (`ZRANGEBYSCORE` / `ZREMRANGEBYSCORE`)
+  2. 동일 `deviceId` 활성 세션 존재 시 재사용 (`REUSED`, HTTP `200`)
+  3. 활성 슬롯 수 검사 (`ZCARD >= limit`이면 `DENIED`, HTTP `409`)
+  4. 신규 슬롯 등록 및 TTL 설정 (`GRANTED`, HTTP `201`)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R1 as 기기 A 요청
+  participant R2 as 기기 B 요청
+  participant App as Media API
+  participant Redis as Redis
+
+  Note over R1,Redis: 대조군 naive — 한도 2, 현재 활성 1
+  R1->>App: POST /v1/sessions
+  R2->>App: POST /v1/sessions
+  App->>Redis: R1: ZCARD slots -> 1 (통과)
+  App->>Redis: R2: ZCARD slots -> 1 (통과)
+  Note over App: 20ms 경쟁 구간 교차
+  App->>Redis: R1: ZADD slots -> 활성 2 (201)
+  App->>Redis: R2: ZADD slots -> 활성 3, 한도 초과 (201)
+
+  Note over R1,Redis: 방어 구현 lua — 한도 2, 현재 활성 1
+  R1->>App: POST /v1/sessions
+  R2->>App: POST /v1/sessions
+  App->>Redis: R1: EVAL acquire.lua (만료 정리 + 검사 + ZADD)
+  Redis-->>App: GRANTED, 활성 2 (201)
+  App->>Redis: R2: EVAL acquire.lua (ZCARD == 2)
+  Redis-->>App: DENIED, 활성 2 (409 Conflict)
+```
+
+- **멱등성 및 장애 정책**:
+  - `Idempotency-Key` 헤더(기본 TTL `5m`)는 사용자별 `contentId`·`deviceId`를 바인딩합니다. 동일 요청 재시도는 활성 세션을 재사용하고, 만료·종료 후 재시도는 신규 발급하며, 상이한 본문 재사용은 `409 Conflict`를 반환합니다.
+  - Redis 장애 시 초과 발급을 허용하지 않는 Fail-Closed 정책으로 `503 Service Unavailable`을 반환합니다.
+  - 기본 세션 TTL은 `30s`이며 하트비트(권장 주기 `LIVE 10s` / `VOD 20s`)로 TTL을 연장하고, 종료 API로 슬롯을 즉시 회수합니다.
+
+---
+
+### 3.2 콘텐츠 메타 캐시 스탬피드 방어 — L1/L2 + Single-Flight + TTL 지터
+
+**문제 상황**: 인기 라이브 핫키 `live-kickoff`가 만료되거나 무효화된 직후 초당 수십~수백 건의 조회가 동시에 들어오면, 모든 요청이 캐시 미스를 겪으며 원본 DB로 직행해 DB 커넥션 고갈과 꼬리 지연 폭증을 유발합니다.
+
+**해결 방식**:
+- **다계층 캐시**: 프로세스 내 Caffeine L1(최대 `10,000`건, TTL `45s`)과 공유 Redis L2(`LIVE 8s` / `VOD 30s`)를 2단계로 배치합니다.
+- **프로세스 내 Single-Flight**: `ConcurrentHashMap<String, CompletableFuture<ContentMetadata>>` 기반으로 동일 키의 동시 미스를 병합합니다. 선행 요청 1건만 `putIfAbsent`를 선점해 원본 DB를 조회하고, 후속 요청들은 해당 `CompletableFuture.join()`으로 결과를 공유받습니다.
+- **TTL 지터 및 Pre-warming**: L2 TTL에 `±30%` 지터(`jitter-ratio: 0.3`)를 적용해 다수 키의 동시 만료를 분산하며, 방송 시작 전 Pre-warm API로 캐시를 사전 적재해 콜드 스타트 미스를 `0`으로 낮춥니다.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C1 as 요청 1 (Leader)
+  participant CN as 요청 2..N (Followers)
+  participant L1 as Caffeine L1
+  participant SF as SingleFlight
+  participant L2 as Redis L2
+  participant DB as MySQL (80ms 지연)
+
+  C1->>L1: GET live-kickoff -> MISS
+  CN->>L1: GET live-kickoff -> MISS
+  C1->>L2: GET live-kickoff -> MISS
+  CN->>L2: GET live-kickoff -> MISS
+
+  C1->>SF: putIfAbsent(key, future) -> 선점 성공
+  CN->>SF: putIfAbsent(key, future) -> 기존 future 대기
+
+  SF->>DB: SELECT content (1회만 실행)
+  DB-->>SF: ContentMetadata 반환
+  SF->>L2: Lua 조건부 SET (TTL ±30% 지터)
+  SF->>L1: L1 적재
+  SF-->>C1: 결과 반환
+  SF-->>CN: 동일 결과 공유 반환 (DB 추가 조회 0)
+```
+
+- **실험 검증**: 캐시를 강제 비운 직후 `80 RPS × 15s` 부하(총 1,201건)를 가했을 때, DB 조회는 단 `1회`만 발생했고 3회 중앙값 기준 `p95 2.70 ms`, `p99 6.12 ms`를 유지했습니다.
+
+---
+
+### 3.3 다중 인스턴스 L1 무효화 및 구 데이터 재삽입 방어
+
+**문제 상황**: 앱 인스턴스가 여러 대일 때 앱 A가 콘텐츠를 무효화해도 앱 B의 로컬 L1에는 구 값이 최대 `45s` 동안 남습니다. 더 까다로운 경우는 **무효화 직전에 시작된 느린 DB 조회**가 무효화 완료 이후에 끝나면서 구 데이터를 L2와 L1에 다시 덮어쓰는 경쟁입니다.
+
+**해결 방식**:
+- **Redis Pub/Sub 전파**: 무효화 시 Redis Lua 스크립트가 공유 `revision`을 갱신하고 L2 키를 삭제한 뒤 `csl:cache:content:invalidate` 채널로 `{"contentId":"live-kickoff"}` 또는 전체 제거 `{"contentId":null}` 이벤트를 발행합니다.
+- **전파 루프 차단**: 구독 인스턴스는 자기 프로세스의 L1만 제거하며 Redis 삭제·재발행을 하지 않습니다. 요청을 처리한 앱 A는 비동기 수신을 기다리지 않고 `finally`에서 즉시 자기 L1을 비웁니다.
+- **재구독 복구**: 최초 구독 및 네트워크 단절 후 재구독이 성립할 때마다 L1 전체를 비워 단절 구간 중 누락된 이벤트를 보완합니다.
 
 ```mermaid
 flowchart TB
   appA["앱 A<br/>invalidate contentId"]
-  lua["Redis Lua<br/>revision 변경 + 공유 L2 DEL + PUBLISH"]
-  l1a["앱 A<br/>해당 Caffeine 항목 제거"]
-  l1b["앱 B · C · …<br/>해당 Caffeine 항목 제거"]
-  next["다음 조회<br/>공유 L2 → 없으면 MySQL"]
+  lua["Redis Lua<br/>공유 revision 갱신 + L2 DEL + PUBLISH"]
+  l1a["앱 A<br/>동기 L1 제거 · finally"]
+  l1b["앱 B · C · …<br/>Pub/Sub 수신 후 자기 L1만 제거"]
+  next["다음 조회<br/>공유 L2 → 미스 시 MySQL"]
 
   appA --> lua
   lua --> l1a
@@ -108,164 +240,138 @@ flowchart TB
   l1b --> next
 ```
 
-- 기존 개별 무효화 API는 모든 구독 앱의 해당 L1을, 전체 무효화 API는 모든 L1을 비웁니다. 메시지 예시는 `{"contentId":"live-kickoff"}`이며 `{"contentId":null}`은 전체 제거입니다.
-- 수신자는 **자기 L1만 제거**합니다. Redis 삭제나 재발행을 하지 않아 전파 루프가 생기지 않습니다.
-- prewarm은 먼저 무효화를 전파하고 원본을 다시 조회해 L2/L1을 채웁니다. 다른 앱은 다음 조회에서 갱신된 L2를 사용합니다.
-- L1 미스 시 공유 revision과 로컬 generation을 캡처합니다. 로더 완료 후 Lua에서 revision이 같을 때만 L2에 저장하고, 로컬 generation도 같을 때만 L1에 저장합니다. 무효화 전에 시작된 조회가 오래된 값을 재삽입하는 것을 막습니다.
-- single-flight 키에도 revision/generation을 포함하므로 무효화 이후의 요청이 이전 조회에 합쳐지지 않습니다. 공유 revision은 모든 콘텐츠에 공통이어서 다른 키의 무효화도 진행 중인 저장을 취소할 수 있습니다. 이미 캐시된 다른 키는 유지됩니다.
-- 구독이 성립할 때마다 L1 전체를 비웁니다. 초기 구독뿐 아니라 연결 복구·재구독에도 적용해 끊긴 동안 놓친 이벤트를 보완합니다.
+- **구 데이터 재삽입 방어 및 Single-Flight 격리**:
+  - L1 미스 시점에 **공유 Redis `revision`**과 **로컬 `generation`**을 함께 캡처합니다.
+  - Single-Flight 키를 `localGeneration:sharedRevision:contentId`로 구성해 무효화 이후 신규 요청이 무효화 이전 로더에 합류하지 않도록 격리합니다.
+  - 원본 DB 조회 완료 후 `content-cache-store.lua`가 현재 Redis `revision`과 캡처한 `revision`을 비교해 일치할 때만 L2에 저장하고, 로컬 `generation`도 일치할 때만 L1에 저장합니다.
 
-Pub/Sub 전파는 **비동기이며 메시지를 영속 보관·재전송하지 않습니다**. 이벤트가 처리되기 전이나 구독이 끊긴 동안에는 기존 L1을 반환할 수 있습니다. 재구독 시 초기화와 기존 TTL이 복구 수단이며, 모든 응답의 강한 일관성을 보장하지는 않습니다. 이미 진행 중인 요청은 이전 값을 반환할 수 있지만 무효화 이후 캐시에 다시 저장하지는 않습니다.
+```mermaid
+sequenceDiagram
+  autonumber
+  participant AppB as 앱 B (느린 로더)
+  participant AppA as 앱 A (무효화 요청)
+  participant Redis as Redis (L2 + Revision + Pub/Sub)
+  participant DB as MySQL
 
-DB 직접 수정, Redis 직접 DEL/만료는 이 앱의 이벤트를 발행하지 않습니다. 콘텐츠 변경 후에는 반드시 앱의 무효화 또는 prewarm 경로를 호출합니다. 기본 L1 TTL은 45초이고 L2 TTL은 LIVE 8초/VOD 30초에 지터를 적용하므로 L2 만료만으로 L1이 즉시 제거되지는 않습니다.
+  AppB->>Redis: revision 조회 -> rev=1 캡처 (local gen=1)
+  AppB->>DB: SELECT live-kickoff (구 데이터 조회 중...)
 
-전체 제거는 작은 로컬 실험을 위해 Lua 내부에서 `csl:content:*`를 `KEYS`로 열거합니다. 데이터가 많으면 Redis를 막으므로 운영 규모에서는 네임스페이스 세대 전환 같은 방식이 필요합니다. 이 구현 역시 단일 Redis 기준이며 Redis Cluster는 지원 대상으로 검증하지 않았습니다.
+  AppA->>Redis: EVAL content-cache-invalidate.lua
+  Note over Redis: revision 1 -> 2 갱신, L2 DEL, PUBLISH
+  Redis-->>AppB: Pub/Sub 무효화 수신 -> L1 제거, local gen 1 -> 2
 
-## 로컬 실행
+  DB-->>AppB: 구 데이터 v1 반환
+  AppB->>Redis: EVAL content-cache-store.lua (expected rev=1)
+  Redis-->>AppB: 현재 rev=2 != 1 -> L2 저장 거부 (0 반환)
+  Note over AppB: local gen=2 != 1 -> L1 저장도 스킵 (구 데이터 재삽입 차단)
+```
 
-필수: JDK 21, Docker/Compose. Gradle은 포함된 wrapper를 사용합니다.
+#### 설계상 트레이드오프 및 현재 제약
+
+- **Single-Flight 범위**: 프로세스 단위만 병합합니다. 다중 인스턴스 간 동시 미스 중복까지 차단하려면 분산 Single-Flight나 분산 락이 필요합니다.
+- **Pub/Sub 일관성**: 메시지 영속 보관·재전송이 없는 비동기 전파여서 지연 구간에는 구 L1이 반환될 수 있습니다. 재구독 시 L1 전체 초기화와 TTL 만료로 최종 일관성에 수렴하며, 강한 일관성이 필요하면 L1 우회 또는 버전 키 전략을 검토해야 합니다.
+- **외부 직접 변경 미감지**: DB 직접 수정이나 Redis 직접 `DEL`·만료는 무효화 이벤트를 발행하지 않습니다. `L1 TTL 45s > L2 LIVE 8s`이므로 데이터 변경 시 반드시 앱 무효화 또는 Pre-warm API를 경유해야 합니다.
+- **전체 무효화 비용**: 로컬 실험용으로 Lua 내부에서 `KEYS csl:content:*`를 사용합니다. 운영 규모에서는 Redis 블로킹을 피하기 위해 네임스페이스 버전 키 전환 방식이 필요합니다.
+- **Redis 토폴로지**: 단일 Redis 서버 기준이며, Redis Cluster 다중 키 Lua 해시태그 및 Sharded Pub/Sub은 검증 대상에서 제외했습니다.
+
+---
+
+## 4. 로컬 실행
+
+**필수 환경**: JDK 21, Docker / Docker Compose (Gradle은 내장 Wrapper 사용)
 
 ```bash
 git clone https://github.com/yjlee0235/live-session-gate.git
 cd live-session-gate
+
+# 1. MySQL · Redis 기동 후 호스트에서 앱 실행
 docker compose up -d mysql redis
 ./gradlew bootRun
 ```
 
-전체 앱을 컨테이너로 실행할 수도 있습니다.
+전체 스택을 컨테이너로 실행하거나 Prometheus/Grafana 관측 스택을 함께 띄울 수 있습니다.
 
 ```bash
+# 컨테이너로 앱까지 일괄 실행 (호스트 ./gradlew bootRun과 동시 실행 금지)
 docker compose --profile app up -d --build
-```
 
-관측 도구는 선택 사항입니다.
-
-```bash
+# 관측 도구 기동 (Grafana 대시보드 자동 프로비저닝)
 docker compose up -d prometheus grafana
 ```
 
-앱: `http://localhost:8080` · Prometheus: `http://localhost:9090` · Grafana: `http://localhost:3000` (`admin` / `admin`)
-
-Prometheus는 호스트의 8080 포트를 한 번만 수집합니다. 호스트 앱과 Compose 앱은 동시에 실행하지 않습니다. Grafana 대시보드는 자동 등록됩니다.
+- **App**: `http://localhost:8080` · **Prometheus**: `http://localhost:9090` · **Grafana**: `http://localhost:3000` (`admin` / `admin`)
 
 ```bash
+# 동작 확인: 시드 계정 user-limit-2, 한도 2
 curl -fsS http://localhost:8080/
 curl -i -X POST http://localhost:8080/v1/sessions \
   -H 'Content-Type: application/json' \
   -H 'Idempotency-Key: demo-1' \
   -d '{"userId":"user-limit-2","contentId":"live-kickoff","deviceId":"phone"}'
+
+# 종료: DB 볼륨까지 삭제할 때만 -v 추가
+docker compose --profile app down
 ```
 
-종료: `docker compose --profile app down`. 실험용 DB 데이터까지 삭제할 때만 `-v`를 추가합니다.
+---
 
-## 부하 테스트 아키텍처
+## 5. 재현 가능한 부하 테스트 및 비교 실험
 
-현재 구현은 Media API의 재생 제어 경로를 대상으로 합니다. 제품 경계는 [AS IS](#as-is-현재-구현)와 같고, 아래는 그 경로를 재는 **검증 환경**입니다. 재생 요청을 받아 동시시청 한도를 확인하고 메타데이터·매니페스트 URL을 반환합니다. 매니페스트 URL은 스텁이며 영상 바이트나 DRM 라이선스는 전송하지 않습니다.
+### 5.1 자원 격리 하네스 — `scripts/load-test.py`
+
+부하 측정의 재현성을 확보하기 위해 `compose.load-test.yml`은 공식 멀티 아키텍처 이미지 Digest를 고정하고, 호스트 포트를 열지 않는 독립 네트워크에서 컨테이너별 cgroup CPU·메모리·Swap 상한을 강제합니다. 반복마다 새 DB 볼륨·Redis·App을 기동해 JVM JIT 및 캐시 상태를 초기화하며, 종료·실패 시 실험 전용 자원만 자동 정리합니다.
 
 ```mermaid
 flowchart TB
-  py["호스트<br/>Python 실행 스크립트<br/>초기화 · 워밍업 · 반복 · 결과 보관"]
+  py["호스트 오케스트레이터 · scripts/load-test.py<br/>환경 초기화 · 워밍업 · 반복 실행 · 중앙값 집계"]
 
-  subgraph bench ["독립 Compose · 내부 네트워크 · 호스트 포트 없음"]
-    k6["k6<br/>1 CPU / 512 MiB"]
-    app["Media API<br/>2 CPU / 1 GiB · JVM 힙 512 MiB<br/>Caffeine L1은 프로세스 안"]
-    redis[("Redis<br/>0.5 CPU / 256 MiB · maxmemory 128 MiB")]
-    mysql[("MySQL<br/>1 CPU / 1 GiB · buffer pool 128 MiB")]
+  subgraph bench ["독립 Compose 스택 · 내부 네트워크 · 호스트 포트 비노출"]
+    k6["k6 2.4.0<br/>1.0 vCPU / 512 MiB"]
+    app["Media API<br/>2.0 vCPU / 1 GiB · Heap 512 MiB · G1GC"]
+    redis[("Redis 7.4<br/>0.5 vCPU / 256 MiB · maxmemory 128 MiB")]
+    mysql[("MySQL 8.4<br/>1.0 vCPU / 1 GiB · buffer pool 128 MiB")]
   end
 
   py --> k6
-  k6 -->|"준비: /actuator/health · 설정 검증<br/>워밍업 · 측정 HTTP app:8080"| app
+  k6 -->|"헬스체크 · 워밍업 · 측정 · app:8080"| app
   app -->|"계정 · 이용권 · 콘텐츠 원본"| mysql
   app -->|"세션 Lua · 공유 L2"| redis
 ```
 
-k6 측정은 세션 동시 요청이거나 콘텐츠 고정 RPS입니다. 세션 실험은 승인·거절·활성 세션·한도 초과 수를, 캐시 실험은 콘텐츠 요청의 지연·처리량·HTTP 오류·DB 조회 증가량을 기록합니다. Prometheus/Grafana는 이 전용 환경에서 실행하지 않습니다.
-
-실제 영상·DRM과 연동할 경우 Media API의 범위와 미디어 전달 경로를 분리합니다. 그 경계는 [TO BE](#to-be-영상과-drm-연동) 그림이며 아직 구현하지 않았습니다. 재생 URL·인증 정보는 Media API가 반환하고, 매니페스트·세그먼트는 CDN을 거쳐 오리진·패키저로, DRM 라이선스는 라이선스 프록시를 거쳐 라이선스 서비스로 갑니다.
-
-영상 전송에는 인코딩·패키징된 HLS/DASH 매니페스트와 세그먼트가 필요합니다([CloudFront 설명](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/on-demand-streaming-video.html)). DRM은 플레이어의 라이선스 요청을 검증하고 정책을 적용해 라이선스 서비스와 연동하는 경로가 추가됩니다([Widevine 설명](https://developers.google.com/widevine/drm/overview)).
-
-확장 시에는 Media API 지연·오류 외에 CDN 처리량·캐시 적중률·오리진 부하와 라이선스 발급·갱신·만료·권한 거절을 별도로 측정해야 합니다. 실제 재생 시작 시간·끊김·복호화 성공 여부는 DRM을 지원하는 실제 플레이어·기기에서 검증해야 하며, 현재 k6 HTTP 테스트만으로 확인할 수 없습니다.
-
-## 자원 제한 환경으로 부하 테스트
-
-필수: Docker Compose 2.24+, Python 3.9+. Docker에 CPU 6개 이상·메모리 4 GiB 이상을 할당합니다. macOS/Linux 또는 Windows의 WSL 환경에서 실행합니다. 앱·DB·Redis·k6는 모두 컨테이너로 실행하므로 호스트의 JDK·k6 설치는 필요하지 않습니다.
+**필수 환경**: Docker Compose 2.24+, Python 3.9+, Docker 할당 자원 CPU 6코어 이상 · 메모리 4 GiB 이상 (호스트 JDK·k6 설치 불필요)
 
 ```bash
-# 기본: 매번 초기화, 10초 워밍업, 80 RPS × 15초 측정, 3회 반복
+# 캐시 스탬피드 비교: 매회 환경 초기화, 10s 워밍업, 80 RPS × 15s, 3회 반복
 python3 scripts/load-test.py cache
-python3 scripts/load-test.py cache --mode naive
+python3 scripts/load-test.py cache --mode naive      # L1 · Single-Flight · TTL 지터 비활성
+python3 scripts/load-test.py cache --prewarm         # 측정 직전 캐시 사전 적재
 
-# 동시시청: 한도 2, 동시 요청 20, 3회 반복
+# 동시시청 한도 레이스 비교: 한도 2, 동시 요청 20, 3회 반복
 python3 scripts/load-test.py sessions
-python3 scripts/load-test.py sessions --mode naive
-
-# 캐시 미리 적재 후 시작
-python3 scripts/load-test.py cache --prewarm
+python3 scripts/load-test.py sessions --mode naive   # 비원자적 Check-Then-Act
 ```
 
-`--runs`와 `--warmup`은 공통 조건, `--rate`·`--duration`은 캐시 부하, `--vus`는 세션 동시 요청 수를 바꿉니다. 비교군에서는 동일한 값을 사용합니다. `cache --mode naive`는 L1·single-flight·지터를 끄고, `sessions --mode naive`는 리미터만 바꿉니다. 기본 세션 TTL이 30초이므로 세션 레이스는 그 안에 끝나는 작은 부하로 실행합니다.
+- **CLI 옵션**: 공통 `--runs`, `--warmup` / 캐시 `--rate`, `--duration` / 세션 `--vus` (비교군 간 동일 값 유지)
+- **산출물 `metrics-raw/load-test/<실행 ID>/`**:
+  - `environment.json`: 커밋 해시·수정 여부·스크립트 SHA-256·호스트 CPU·Docker 사양·실행 조건
+  - `run-N/`: 적용된 Compose 설정·실제 cgroup 자원 한도·이미지 ID·단계별 로그·k6 원자료
+  - `summary.json`: 반복별 지표와 중앙값 (표본 1,000건 미만 시 p95/p99 중앙값 생략)
+  - `status.json`: 성공 여부 — HTTP 오류·`dropped_iterations`·Lua 한도 초과·자원 한도 미적용·OOM 발생 시 자동 실패
 
-반복마다 새 DB 볼륨·Redis·앱을 시작해 시드 데이터와 JVM/L1 상태를 초기화합니다. 준비 확인과 워밍업을 마치면 측정 스크립트가 세션 또는 L1/L2 캐시를 비웁니다. `--prewarm`은 측정 직전에 캐시를 미리 채웁니다. 이때의 준비 요청과 DB 조회는 측정 통계에서 제외합니다. 종료·실패 시에는 해당 실험의 컨테이너·네트워크·볼륨만 정리하며 개발용 환경은 별도로 유지합니다. SIGKILL·Docker 중단 시에는 남은 프로젝트와 잠금 디렉터리를 수동 정리해야 할 수 있습니다.
+> **측정 해석 원칙**: CPU cgroup 상한은 CPU 시간 상한이지 성능 예약이 아닙니다. 전후 비교는 동일 머신에서 백그라운드 부하를 최소화한 상태로 수행하며, 단일 수치가 아닌 3회 반복 전체와 편차를 함께 확인합니다. 세부 검증 기록은 [docs/verification.md](docs/verification.md)를 참조하세요.
 
-`compose.load-test.yml`은 공식 이미지의 멀티 아키텍처 digest를 고정하고 CPU·메모리·swap 한도를 명시합니다. JVM은 힙 512 MiB·논리 CPU 2개·G1 GC·Virtual Threads off로 고정합니다. k6 스크립트는 실행 중 외부 JavaScript를 다운로드하지 않습니다.
+### 5.2 프로필별 수동 실행 — 호스트 k6
 
-결과는 `metrics-raw/load-test/<실행 ID>/`에 저장합니다.
-
-- `environment.json`: 소스 커밋·수정 여부·실행 파일 SHA-256·호스트 CPU 모델·Docker CPU/메모리·아키텍처·버전·실행 조건
-- `run-N/`: 실제 Compose 설정·서버와 k6의 자원 한도·이미지 ID·아키텍처·단계별 로그·k6 원자료
-- `summary.json`: 반복별 결과와 중앙값. 각 반복의 요청이 1,000건 미만이면 p95/p99 중앙값 생략
-- `status.json`: 실험 성공 여부. 오류·누락된 부하(`dropped_iterations`)·Lua 한도 초과·자원 제한 미적용·OOM은 실패 처리
-
-CPU 한도는 CPU 시간 상한이며 성능을 동일하게 만드는 예약이 아닙니다. 다른 프로그램·컨테이너를 줄이고 같은 머신에서 전후를 비교하세요. ARM과 x86은 각 아키텍처의 이미지를 네이티브로 실행하며, 머신이 다르면 절대 응답시간·처리량과 비원자적 레이스의 초과 수가 달라질 수 있습니다. CPU·디스크·Docker VM·스케줄링·TTL 지터 차이도 남습니다. 결과에는 모든 반복과 편차를 함께 확인해야 합니다.
-
-## API
-
-| 메서드 | 경로 | 동작 |
-|---|---|---|
-| POST | `/v1/sessions` | `userId`, `contentId`, `deviceId`로 발급. 신규 201, 재사용 200, 한도 초과 409 |
-| POST | `/v1/sessions/{id}/heartbeat` | TTL 연장. 선택 본문 `positionMs`는 응답에만 반영 |
-| DELETE | `/v1/sessions/{id}` | 슬롯 반환 |
-| GET | `/v1/contents/{id}` | 캐시를 통한 콘텐츠 메타 조회 |
-| GET | `/v1/admin/stats` | 설정 플래그, DB 조회 수, 캐시 hit/miss, 발급 카운트 |
-| GET / DELETE | `/v1/admin/sessions?userId=` | 활성 세션 조회 / 초기화 |
-| POST | `/v1/admin/cache/invalidate?contentId=` | 공유 L2 제거 + 모든 구독 앱의 해당 L1 제거 |
-| POST | `/v1/admin/cache/invalidate-all` | 공유 L2와 모든 구독 앱의 L1 전체 제거 |
-| POST | `/v1/admin/cache/prewarm?contentId=` | 이전 값 무효화 전파 후 콘텐츠 캐시 미리 적재 |
-| GET | `/actuator/prometheus` | 메트릭 |
-
-시드 계정: `user-limit-1`, `user-limit-2`, `user-limit-4` (한도 1/2/4). 콘텐츠: `live-kickoff` (LIVE), `vod-sample` (VOD).
-
-선택 헤더 `Idempotency-Key`는 사용자별로 요청 콘텐츠·기기를 연결합니다. 키 유효기간 중 다른 요청 본문으로 재사용하면 409입니다. 같은 요청은 활성 세션을 재사용하고, 세션이 종료되거나 만료되면 새 세션을 발급합니다. 기본 세션 TTL은 30초, 키 유효기간은 5분입니다.
-
-## 로컬 테스트
+기동 중인 로컬 앱에서 개별 플래그 조합을 수동으로 실험할 때는 Spring 프로필 또는 환경 변수를 전환합니다. 프로필 변경 시 앱 재시작이 필요합니다.
 
 ```bash
-./gradlew --no-daemon build
-```
-
-통합 테스트에 Docker가 필요합니다. MySQL은 Testcontainers로 시작합니다. Redis 테스트는 Testcontainers 또는 별도로 시작한 임시 `redis-server`를 사용하며 기존 localhost Redis 데이터를 사용하지 않습니다.
-
-주요 검증은 한도보다 많은 동시 요청, 기기 재사용, TTL 만료, 하트비트/종료, 멱등성 충돌·재시도, Redis 장애 응답, 캐시 미스 병합·무효화·pre-warm입니다. `naive` 테스트는 의도적으로 한도 초과를 재현합니다.
-
-코드를 변경한 뒤 로컬에서 위 명령으로 테스트와 빌드를 확인합니다.
-
-로컬 확인 결과와 조건은 [검증 기록](docs/verification.md)에 정리했습니다.
-
-## 비교 실험
-
-프로필을 바꿀 때 앱을 재시작합니다. 한 번에 한 조건만 변경합니다.
-
-```bash
-./gradlew bootRun                                             # Lua + 보호 캐시
+./gradlew bootRun                                                # 기본: Lua + 보호 캐시
 ./gradlew bootRun --args='--spring.profiles.active=limiter-naive'
-./gradlew bootRun --args='--spring.profiles.active=cache-naive'  # Redis만, 고정 TTL
+./gradlew bootRun --args='--spring.profiles.active=cache-naive'  # L2 단독, 고정 TTL
 ./gradlew bootRun --args='--spring.profiles.active=cache-protected'
 ```
 
-개별 캐시 기법은 `APP_CACHE_L1_ENABLED`, `APP_CACHE_SINGLE_FLIGHT_ENABLED`, `APP_CACHE_TTL_JITTER_ENABLED`로 제어합니다. `VIRTUAL_THREADS=true`는 선택 사항입니다. 원본 조회의 인위 지연은 `app.cache.db-query-delay`로 조절합니다.
-
-기존에 실행한 앱에서 수동으로 실험하려면 호스트에 k6를 설치한 뒤 아래 명령을 사용합니다. 위 전용 스크립트는 이 설치가 필요하지 않습니다.
+- **세부 플래그**: `APP_CACHE_L1_ENABLED`, `APP_CACHE_SINGLE_FLIGHT_ENABLED`, `APP_CACHE_TTL_JITTER_ENABLED`, `VIRTUAL_THREADS` (`compose.load-test.yml`에서는 재현성을 위해 `false` 고정), `app.cache.db-query-delay` (기본 `80ms`)
 
 ```bash
 mkdir -p metrics-raw
@@ -274,8 +380,31 @@ k6 run -e RATE=80 -e DURATION=15s k6/cache-stampede-spike.js
 k6 run -e RATE=80 -e DURATION=15s -e PREWARM=true -e INVALIDATE=false k6/cache-stampede-spike.js
 ```
 
-공통 환경 변수: `BASE_URL`, `CONTENT_ID`. 세션 실험: `USER_ID`, `LIMIT`, `VUS` (기본 한도 2, VU 20). 캐시 실험: `RATE`, `DURATION`, `PREWARM`, `INVALIDATE`.
+---
 
-세션 스크립트는 실행마다 새로운 기기·멱등성 키를 사용합니다. 캐시 스크립트의 `compact` 결과는 콘텐츠 요청만으로 p95/p99·RPS·에러율을 집계하고 준비 단계 이후 DB 조회 증가량을 기록합니다. 원자료 JSON은 `metrics-raw/`에 저장하며 다음 실행에서 같은 이름을 덮어쓰므로 비교 전에 별도 보관합니다.
+## 6. API 명세
 
-측정값은 **로컬 부하 테스트**로만 해석합니다. 비교 시 커밋·기기·프로필·플래그·요청 수를 함께 기록하고, 워밍업 후 같은 조건을 3회 측정해 중앙값을 사용합니다. p95/p99 비교는 요청이 1,000건 이상일 때만 사용합니다. 아직 수행하지 않은 성능 비교 수치는 기재하지 않습니다.
+시드 데이터: 계정 `user-limit-1` · `user-limit-2` · `user-limit-4` (한도 1/2/4), 콘텐츠 `live-kickoff` (`LIVE`) · `vod-sample` (`VOD`).
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| `POST` | `/v1/sessions` | `userId`, `contentId`, `deviceId`로 세션 발급 (`Idempotency-Key` 선택). 신규 `201`, 기기 재사용 `200`, 한도 초과/키 충돌 `409`, Redis 장애 `503` |
+| `POST` | `/v1/sessions/{id}/heartbeat` | 세션 TTL 연장 (`positionMs` 선택 본문은 응답에만 반영) |
+| `DELETE` | `/v1/sessions/{id}` | 활성 세션 종료 및 슬롯 즉시 반환 |
+| `GET` | `/v1/contents/{id}` | L1 → L2 → MySQL Single-Flight 경로로 콘텐츠 메타 조회 |
+| `GET` | `/v1/admin/stats` | 활성 캐시/리미터 플래그, DB 조회 수, L1/L2 hit·miss, 세션 발급 통계 |
+| `GET` / `DELETE` | `/v1/admin/sessions?userId=` | 특정 계정의 활성 세션 조회 / 초기화 |
+| `POST` | `/v1/admin/cache/invalidate?contentId=` | 공유 L2 삭제 + 모든 구독 인스턴스의 해당 L1 제거 |
+| `POST` | `/v1/admin/cache/invalidate-all` | 공유 L2 및 모든 구독 인스턴스의 L1 전체 제거 |
+| `POST` | `/v1/admin/cache/prewarm?contentId=` | 기존 값 무효화 전파 후 원본 재조회로 L2/L1 사전 적재 |
+| `GET` | `/actuator/prometheus` | Prometheus 스크래핑용 메트릭 |
+
+---
+
+## 7. 로컬 빌드 및 회귀 테스트
+
+```bash
+./gradlew --no-daemon build
+```
+
+Docker가 실행 중이어야 하며, MySQL은 Testcontainers로, Redis는 Testcontainers 또는 격리된 임시 `redis-server`로 기동해 로컬 Redis 데이터를 오염시키지 않습니다. 상세 테스트 항목과 검증 이력은 [실험 및 검증 리포트](docs/verification.md)를 참조하세요.
