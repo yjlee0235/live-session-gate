@@ -26,7 +26,7 @@
   - 2계층 캐시: Caffeine L1 + 공유 Redis L2
   - 프로세스 내 Single-Flight로 동시 미스 요청 병합
   - L2 TTL 지터 ±30%로 동시 만료 분산
-  - 방송 전 Pre-warming으로 콜드 스타트 미스 제거
+  - 방송 전 Cache Warming으로 콜드 스타트 미스 제거
 - **검증 방법**: `cache-naive` (L2 단독·고정 TTL) vs. `cache-protected` — k6 고정 RPS 스파이크 (`80 RPS × 15s`, DB 지연 `80ms`)
 
 ### 실험 3. 다중 인스턴스 L1 캐시 불일치
@@ -185,7 +185,7 @@ sequenceDiagram
 **해결 방식**:
 - **다계층 캐시**: 프로세스 내 Caffeine L1(최대 `10,000`건, TTL `45s`)과 공유 Redis L2(`LIVE 8s` / `VOD 30s`)를 2단계로 배치합니다.
 - **프로세스 내 Single-Flight**: `ConcurrentHashMap<String, CompletableFuture<ContentMetadata>>` 기반으로 동일 키의 동시 미스를 병합합니다. 선행 요청 1건만 `putIfAbsent`를 선점해 원본 DB를 조회하고, 후속 요청들은 해당 `CompletableFuture.join()`으로 결과를 공유받습니다.
-- **TTL 지터 및 Pre-warming**: L2 TTL에 `±30%` 지터(`jitter-ratio: 0.3`)를 적용해 다수 키의 동시 만료를 분산하며, 방송 시작 전 Pre-warm API로 캐시를 사전 적재해 콜드 스타트 미스를 `0`으로 낮춥니다.
+- **TTL 지터 및 Cache Warming**: L2 TTL에 `±30%` 지터(`jitter-ratio: 0.3`)를 적용해 다수 키의 동시 만료를 분산하며, 방송 시작 전 `/v1/admin/cache/prewarm` API로 캐시를 사전 적재해 콜드 스타트 미스를 `0`으로 낮춥니다.
 
 ```mermaid
 sequenceDiagram
@@ -270,7 +270,7 @@ sequenceDiagram
 
 - **Single-Flight 범위**: 프로세스 단위만 병합합니다. 다중 인스턴스 간 동시 미스 중복까지 차단하려면 분산 Single-Flight나 분산 락이 필요합니다.
 - **Pub/Sub 일관성**: 메시지 영속 보관·재전송이 없는 비동기 전파여서 지연 구간에는 구 L1이 반환될 수 있습니다. 재구독 시 L1 전체 초기화와 TTL 만료로 최종 일관성에 수렴하며, 강한 일관성이 필요하면 L1 우회 또는 버전 키 전략을 검토해야 합니다.
-- **외부 직접 변경 미감지**: DB 직접 수정이나 Redis 직접 `DEL`·만료는 무효화 이벤트를 발행하지 않습니다. `L1 TTL 45s > L2 LIVE 8s`이므로 데이터 변경 시 반드시 앱 무효화 또는 Pre-warm API를 경유해야 합니다.
+- **외부 직접 변경 미감지**: DB 직접 수정이나 Redis 직접 `DEL`·만료는 무효화 이벤트를 발행하지 않습니다. `L1 TTL 45s > L2 LIVE 8s`이므로 데이터 변경 시 반드시 앱 무효화 또는 Cache Warming API를 경유해야 합니다.
 - **전체 무효화 비용**: 로컬 실험용으로 Lua 내부에서 `KEYS csl:content:*`를 사용합니다. 운영 규모에서는 Redis 블로킹을 피하기 위해 네임스페이스 버전 키 전환 방식이 필요합니다.
 - **Redis 토폴로지**: 단일 Redis 서버 기준이며, Redis Cluster 다중 키 Lua 해시태그 및 Sharded Pub/Sub은 검증 대상에서 제외했습니다.
 
