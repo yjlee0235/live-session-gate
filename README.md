@@ -1,6 +1,6 @@
 # live-session-gate
 
-재생을 시작해도 되는지를 판단하는 Kotlin/Spring Boot API입니다. 동시 발급이 한도를 넘는지, L1과 L2에 이전 콘텐츠 값이 남는지 구현을 바꿔 확인합니다.
+재생을 시작해도 되는지를 판단하는 Kotlin/Spring Boot API입니다. 동시 발급이 한도를 넘는지, 로컬 캐시(L1)와 공유 캐시(L2)에 이전 콘텐츠 값이 남는지 구현을 바꿔 확인합니다.
 
 영상 바이트, DRM 라이선스, 로그인 검사는 이번 범위에서 제외했습니다.
 
@@ -19,13 +19,13 @@ flowchart LR
   linkStyle 0,1,2 stroke:#d4380d,stroke-width:2px
 ```
 
-## 문제 2. L1·L2 미스 때 DB로 몰리고, 다른 서버 L1에 stale이 남는다
+## 문제 2. 로컬·공유 캐시가 같이 미스나면 DB로 몰리고, 다른 서버 로컬 캐시에 stale이 남는다
 
-L1은 프로세스 메모리의 Caffeine이고, L2는 서버가 같이 보는 Redis입니다. 조회는 L1, L2, MySQL 순입니다. L1과 L2가 둘 다 비어 있으면 그 조회마다 MySQL로 갑니다. L1은 다른 서버가 읽지 못하므로, A가 L2를 지워도 B는 자기 L1의 stale을 반환합니다.
+로컬 캐시(L1)는 이 서버 메모리의 Caffeine이고, 공유 캐시(L2)는 서버들이 같이 보는 Redis입니다. 조회는 로컬 캐시, 공유 캐시, MySQL 순입니다. 둘 다 비어 있으면 그 조회마다 MySQL로 갑니다. 로컬 캐시는 다른 서버가 읽지 못하므로, A가 공유 캐시를 지워도 B는 자기 로컬 캐시의 stale을 반환합니다.
 
 ```mermaid
 flowchart LR
-  a["조회 1"] --> empty["race condition 발생<br/>L1 미스와 L2 미스를 조회 N개가 동시에 봄"]
+  a["조회 1"] --> empty["race condition 발생<br/>로컬·공유 캐시 미스를 조회 N개가 동시에 봄"]
   b["조회 2"] --> empty
   n["조회 N"] --> empty
   empty --> db["MySQL이 N번 받음<br/>채우는 조회는 1번이면 충분"]
@@ -36,8 +36,8 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  a["앱 A가 L2를 삭제"] --> fresh["A의 다음 조회는 MySQL의 새 값"]
-  b["앱 B의 L1은 삭제 알림을 못 받음"] --> stale["L1 stale 반환"]
+  a["앱 A가 공유 캐시(L2)를 삭제"] --> fresh["A의 다음 조회는 MySQL의 새 값"]
+  b["앱 B의 로컬 캐시(L1)는 알림을 못 받음"] --> stale["로컬 캐시 stale 반환"]
   classDef hit fill:#fff1f0,stroke:#d4380d,stroke-width:2px
   class stale hit
   linkStyle 1 stroke:#d4380d,stroke-width:2px
@@ -47,25 +47,37 @@ flowchart LR
 
 ### 문제 1
 
-기본 설정은 Redis Lua와 `reject`입니다. 한 스크립트 안에서 인원을 확인하고 세션을 넣기 때문에, 활성 세션 수는 한도를 넘지 않습니다. `reject`는 한도가 차면 새 발급을 409로 거절합니다. `evict-lru`로 바꾸면 새 발급은 받아들이고, 마지막 heartbeat가 가장 오래된 세션을 끊습니다.
+앱을 그대로 띄우면 세션 발급은 Redis 안에서 스크립트 한 번으로 끝납니다. 인원을 세는 일과 세션을 넣는 일이 나뉘지 않아서, 그 사이에 다른 요청이 끼어들지 않습니다. 활성 세션 수는 한도를 넘지 않습니다.
 
-| 구현 | 한도 | 한도가 찼을 때 | 같이 생기는 일 |
-|---|---|---|---|
-| 조회 후 저장 `limiter-naive` | 한도를 넘길 수 있습니다 | 빈자리 1개를 본 요청이 모두 발급됩니다 | Redis 스크립트를 쓰지 않습니다. check-then-act의 한도 초과 발급을 재현합니다 |
-| Lua + `reject` | 활성 수는 한도 이하입니다 | 새 발급은 409입니다. 재생 중인 세션은 유지됩니다 | 누군가 종료하거나 TTL이 지나야 자리가 납니다. Redis가 내려가면 발급은 503입니다 |
-| Lua + `evict-lru` | 활성 수는 한도 이하입니다 | 새 발급은 201입니다. 마지막 heartbeat가 가장 오래된 세션을 끊습니다 | 끊긴 세션은 다음 heartbeat에서 410을 받습니다. 간격은 LIVE 10초, VOD 20초입니다 |
+한도가 이미 차 있으면 새 발급을 거절하고 409를 반환합니다. 재생 중인 세션은 그대로 둡니다. 이 동작의 설정 이름이 `reject`입니다.
+
+`APP_SESSION_FULL_LIMIT_POLICY=evict-lru`로 바꾸면 거절하지 않습니다. 새 발급은 201로 받아들이고, 마지막 heartbeat가 가장 오래된 세션을 끊습니다. 끊긴 세션은 다음 heartbeat에서 410을 받습니다. LIVE는 10초, VOD는 20초 간격입니다.
+
+| 구현 | 한도가 찼을 때 | 재생 중인 세션 |
+|---|---|---|
+| 조회 후 저장. `limiter-naive` | 빈자리 1개를 본 요청이 모두 발급됩니다. 한도를 넘습니다 | 그대로입니다. Redis 스크립트를 쓰지 않습니다 |
+| 스크립트 한 번. `reject` | 새 발급은 409입니다 | 유지됩니다. 자리는 종료나 TTL 뒤에 납니다. Redis가 내려가면 발급은 503입니다 |
+| 스크립트 한 번. `evict-lru` | 새 발급은 201입니다 | 마지막 heartbeat가 가장 오래된 세션을 끊습니다. 그 세션의 다음 heartbeat는 410입니다 |
 
 ### 문제 2
 
-기본 실행은 Caffeine L1, Redis L2, single-flight, Pub/Sub을 모두 켭니다. L1에 값이 있으면 L2를 다시 읽지 않습니다. L1이 없고 L2에 있으면 L2를 반환하고 L1에 넣습니다. L2도 없으면 MySQL에서 읽어 L1과 L2에 넣습니다. 같은 프로세스에서 L1·L2가 동시에 미스난 조회는 single-flight가 MySQL 호출을 한 번으로 합칩니다. 무효화는 L2를 지운 뒤 Pub/Sub으로 다른 서버의 L1을 지웁니다. L2 TTL은 LIVE 8초, VOD 30초이고, L1 TTL 기본값은 2초입니다.
+조회는 가까운 캐시부터 봅니다.
 
-| 구현 | L1·L2가 동시에 미스날 때 | 다른 서버 L1의 stale | 같이 생기는 일 |
-|---|---|---|---|
-| L2만, TTL 고정 `cache-naive` | L2 미스마다 MySQL을 조회합니다 | L1이 없어서 다른 서버에 stale이 남지 않습니다 | L2의 이전 값은 TTL 동안 남습니다. LIVE 8초, VOD 30초입니다 |
-| L1 + L2 + single-flight + TTL 지터 | 그 프로세스에서는 MySQL을 한 번 조회합니다 | 다른 서버 L1에는 알리지 않습니다. L1 TTL이 지나기 전에는 stale을 줍니다 | 서버 수만큼 MySQL 조회가 날 수 있습니다. 지터는 L2 TTL만 ±30%로 흩습니다. L1 TTL은 고정입니다 |
-| L1 + L2 + Pub/Sub | 무효화한 뒤 각 서버가 L2 또는 MySQL을 다시 읽습니다 | 메시지를 받은 서버는 L1을 지웁니다. 못 받으면 최대 2초 남습니다 | 구독이 다시 연결되면 그 서버의 콘텐츠 L1을 비웁니다 |
+1. 로컬 캐시(L1)는 이 서버 메모리의 Caffeine입니다. 여기에 있으면 그대로 반환하고 Redis는 보지 않습니다.
+2. 로컬 캐시에 없으면 공유 캐시(L2)를 봅니다. 공유 캐시는 서버들이 같이 쓰는 Redis입니다. 값이 있으면 반환하고 로컬 캐시에도 넣습니다.
+3. 공유 캐시에도 없으면 MySQL에서 읽어 로컬 캐시와 공유 캐시에 넣습니다.
 
-`contentId`를 지정하면 그 콘텐츠의 L2와 구독 서버의 L1만 지웁니다. 전체를 지정하면 콘텐츠 L1과 L2 키 `csl:content:*`를 지웁니다. 세션 키는 지우지 않습니다. pre-warm은 측정 전에 L1·L2를 비우고 MySQL에서 다시 채워 L1과 L2에 넣습니다.
+같은 서버에서 그 순간 같이 미스난 조회는 single-flight가 MySQL 호출 한 번으로 합칩니다. 서버가 여러 대면 서버마다 한 번씩은 갈 수 있습니다.
+
+콘텐츠를 지우면 공유 캐시(L2)의 그 값을 지우고, Pub/Sub으로 다른 서버의 로컬 캐시(L1)도 지웁니다. 메시지를 못 받은 서버는 로컬 캐시 TTL이 끝날 때까지 이전 값을 줍니다. 로컬 캐시 TTL 기본값은 2초입니다. 공유 캐시는 LIVE 8초, VOD 30초이며, 이 시간에만 ±30% 지터가 붙습니다.
+
+| 구현 | 동시에 미스날 때 | 다른 서버의 로컬 캐시 |
+|---|---|---|
+| 공유 캐시만. `cache-naive` | 공유 캐시(L2)에 없으면 요청마다 MySQL로 갑니다 | 로컬 캐시가 없어서 다른 서버에 이전 값이 남지 않습니다 |
+| 로컬 캐시와 공유 캐시, single-flight, TTL 지터 | 그 서버에서는 MySQL을 한 번 조회합니다 | 지우라는 알림이 없습니다. 로컬 캐시 TTL 전에는 이전 값을 줍니다 |
+| 위 구성에 Pub/Sub | 지운 뒤 각 서버가 공유 캐시나 MySQL을 다시 읽습니다 | 메시지를 받은 서버는 로컬 캐시를 지웁니다. 못 받으면 최대 2초입니다. 구독이 다시 연결되면 그 서버의 콘텐츠 로컬 캐시를 비웁니다 |
+
+`contentId`를 지정하면 그 콘텐츠만 지웁니다. 전체를 지정하면 콘텐츠 로컬 캐시와 공유 캐시 키 `csl:content:*`를 지웁니다. 세션 키는 지우지 않습니다. pre-warm은 측정 전에 두 캐시를 비운 다음 MySQL에서 다시 읽습니다.
 
 ## 기술 구성
 
@@ -73,7 +85,7 @@ flowchart LR
 - 데이터: Redis 7.4, MySQL 8.4, Caffeine
 - 검증: Testcontainers, k6
 
-세션 발급은 Redis Lua가 처리합니다. 콘텐츠 조회는 Caffeine L1, Redis L2, MySQL 순입니다. L1과 single-flight는 서버 프로세스 안에서만 동작하고, L2용 Redis는 한 대입니다.
+세션 발급은 Redis Lua가 처리합니다. 콘텐츠 조회는 로컬 캐시(L1, Caffeine), 공유 캐시(L2, Redis), MySQL 순입니다. 로컬 캐시와 single-flight는 서버 프로세스 안에서만 동작하고, 공유 캐시용 Redis는 한 대입니다.
 
 ## 실행
 
@@ -98,7 +110,7 @@ curl -s -X POST 'http://localhost:8080/v1/admin/cache/invalidate?contentId=live-
 curl -s http://localhost:8081/v1/admin/stats
 ```
 
-8081의 L1이 비면 `dbQueries`나 `l1Misses`가 늘거나, DB 조회에 넣은 80ms 지연이 한 번 보입니다. `GET /`의 `fullLimitPolicy`가 `reject`인지 `evict-lru`인지 알려 줍니다.
+8081의 로컬 캐시(L1)가 비면 `dbQueries`나 `l1Misses`가 늘거나, DB 조회에 넣은 80ms 지연이 한 번 보입니다. `GET /`의 `fullLimitPolicy`가 `reject`인지 `evict-lru`인지 알려 줍니다.
 
 ```bash
 docker compose --profile app up -d --build
@@ -127,19 +139,19 @@ flowchart LR
   subgraph api ["Media API"]
     session["세션 발급 · 하트비트 · 종료"]
     meta["콘텐츠 메타"]
-    l1["Caffeine L1"]
+    l1["로컬 캐시 L1<br/>Caffeine"]
   end
 
   mysql[("MySQL<br/>계정 · 이용권 · 콘텐츠")]
-  redis[("Redis<br/>세션 Lua · 공유 L2")]
+  redis[("Redis<br/>세션 Lua · 공유 캐시 L2")]
 
   client --> session
   client --> meta
   session --> mysql
   session --> redis
   meta --> l1
-  l1 -->|"미스"| redis
-  meta -->|"L2 미스"| mysql
+  l1 -->|"로컬 캐시 미스"| redis
+  meta -->|"공유 캐시 미스"| mysql
 ```
 
 ## API
@@ -150,10 +162,10 @@ flowchart LR
 | POST | `/v1/sessions/{id}/heartbeat` | TTL 연장. 끊긴 세션은 410 |
 | DELETE | `/v1/sessions/{id}` | 자리 반환. 이미 끊긴 세션도 204 |
 | GET | `/v1/contents/{id}` | 콘텐츠 메타 |
-| POST | `/v1/admin/cache/invalidate?contentId=` | 해당 콘텐츠의 L2와, 구독 중인 서버의 L1을 삭제 |
-| POST | `/v1/admin/cache/invalidate-all` | 콘텐츠 L1과 L2(`csl:content:*`)를 삭제 |
-| POST | `/v1/admin/cache/prewarm?contentId=` | L1·L2를 지운 뒤 MySQL에서 읽어 다시 넣음 |
-| GET | `/v1/admin/stats` | L1·L2 카운트와 발급 카운트 |
+| POST | `/v1/admin/cache/invalidate?contentId=` | 해당 콘텐츠의 공유 캐시(L2)와, 구독 중인 서버의 로컬 캐시(L1)를 삭제 |
+| POST | `/v1/admin/cache/invalidate-all` | 콘텐츠 로컬 캐시와 공유 캐시(`csl:content:*`)를 삭제 |
+| POST | `/v1/admin/cache/prewarm?contentId=` | 로컬 캐시와 공유 캐시를 지운 뒤 MySQL에서 읽어 다시 넣음 |
+| GET | `/v1/admin/stats` | 로컬·공유 캐시 카운트와 발급 카운트 |
 
 로컬 DB에는 `user-limit-1`, `user-limit-2`, `user-limit-4`가 들어 있고 한도는 1, 2, 4입니다. 콘텐츠는 `live-kickoff`(LIVE), `vod-sample`(VOD)입니다. 같은 `Idempotency-Key`와 같은 본문이면 같은 세션을 돌려주고, 본문이 다르면 409입니다. 세션 TTL은 30초, 이 키는 5분입니다.
 
@@ -175,7 +187,7 @@ flowchart LR
 ./gradlew bootRun --args='--spring.profiles.active=cache-naive'
 ```
 
-L1, single-flight, TTL 지터, Pub/Sub은 `APP_CACHE_L1_ENABLED`, `APP_CACHE_SINGLE_FLIGHT_ENABLED`, `APP_CACHE_TTL_JITTER_ENABLED`, `APP_CACHE_L1_PUBSUB_INVALIDATION_ENABLED`로 각각 끌 수 있습니다. 한도가 찼을 때의 동작은 `APP_SESSION_FULL_LIMIT_POLICY=reject` 또는 `evict-lru`입니다.
+로컬 캐시(L1), single-flight, TTL 지터, Pub/Sub은 `APP_CACHE_L1_ENABLED`, `APP_CACHE_SINGLE_FLIGHT_ENABLED`, `APP_CACHE_TTL_JITTER_ENABLED`, `APP_CACHE_L1_PUBSUB_INVALIDATION_ENABLED`로 각각 끌 수 있습니다. 한도가 찼을 때의 동작은 `APP_SESSION_FULL_LIMIT_POLICY=reject` 또는 `evict-lru`입니다.
 
 부하 테스트는 Docker Compose 2.24+와 Python 3.9+입니다. Docker에 CPU 6개, 메모리 4GiB 이상을 할당합니다.
 
@@ -188,4 +200,4 @@ python3 scripts/load-test.py sessions --mode naive
 
 세션 스크립트 기본값은 한도 2, 동시 요청 20입니다. 캐시 스크립트 기본값은 80 RPS, 15초, 3회입니다. 결과 파일은 `metrics-raw/load-test/<실행 ID>/`에 저장됩니다. 머신이 다르면 숫자도 다릅니다. 측정값은 아직 없습니다.
 
-이미 떠 있는 앱은 호스트의 k6로 볼 수 있습니다. 한도 초과 발급은 `k6/session-limit-race.js`, L1·L2 미스는 `k6/cache-stampede-spike.js`, 서버 두 대의 L1 무효화는 `k6/l1-pubsub-invalidation.js`입니다. `k6/session-evict-lru.js`는 `fullLimitPolicy`가 `evict-lru`가 아니면 시작 직후 실패합니다.
+이미 떠 있는 앱은 호스트의 k6로 볼 수 있습니다. 한도 초과 발급은 `k6/session-limit-race.js`, 로컬·공유 캐시 미스는 `k6/cache-stampede-spike.js`, 서버 두 대의 로컬 캐시 무효화는 `k6/l1-pubsub-invalidation.js`입니다. `k6/session-evict-lru.js`는 `fullLimitPolicy`가 `evict-lru`가 아니면 시작 직후 실패합니다.
