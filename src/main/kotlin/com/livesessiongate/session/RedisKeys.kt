@@ -9,16 +9,16 @@ object RedisKeys {
 
     const val EVICTED_REASON = "EVICTED_LRU"
 
-    fun slots(userId: String) = "csl:user:{$userId}:slots"
+    fun slots(userId: String) = "csl:user:{u:$userId}:slots"
 
-    fun devices(userId: String) = "csl:user:{$userId}:devices"
+    fun devices(userId: String) = "csl:user:{u:$userId}:devices"
 
-    fun activity(userId: String) = "csl:user:{$userId}:activity"
+    fun activity(userId: String) = "csl:user:{u:$userId}:activity"
 
     /** 세션 메타. 사용자 키와 같은 hash tag라 한 Lua에서 같이 다룰 수 있다. */
-    fun session(userId: String, sessionId: String) = "csl:user:{$userId}:session:$sessionId"
+    fun session(userId: String, sessionId: String) = "csl:user:{u:$userId}:session:$sessionId"
 
-    fun tombstone(userId: String, sessionId: String) = "csl:user:{$userId}:evicted:$sessionId"
+    fun tombstone(userId: String, sessionId: String) = "csl:user:{u:$userId}:evicted:$sessionId"
 
     /**
      * sessionId → userId. 사용자 슬롯과 슬롯이 다를 수 있으므로 Lua 안에서 읽거나 쓰지 않는다.

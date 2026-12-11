@@ -17,7 +17,7 @@ local function now_ms()
 end
 
 local function session_key(sid)
-  return 'csl:user:{' .. userId .. '}:session:' .. sid
+  return 'csl:user:{u:' .. userId .. '}:session:' .. sid
 end
 
 local now = now_ms()

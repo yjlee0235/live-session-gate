@@ -12,8 +12,8 @@ local activity = KEYS[3]
 local userId = ARGV[1]
 local ids = redis.call('ZRANGE', slots, 0, -1)
 for _, sid in ipairs(ids) do
-  redis.call('DEL', 'csl:user:{' .. userId .. '}:session:' .. sid)
-  redis.call('DEL', 'csl:user:{' .. userId .. '}:evicted:' .. sid)
+  redis.call('DEL', 'csl:user:{u:' .. userId .. '}:session:' .. sid)
+  redis.call('DEL', 'csl:user:{u:' .. userId .. '}:evicted:' .. sid)
 end
 redis.call('DEL', slots, devices, activity)
 return ids

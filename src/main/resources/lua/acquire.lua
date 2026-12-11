@@ -2,10 +2,10 @@
 -- 만료 정리, 같은 deviceId 재사용, 한도 검사, evict-lru, 발급이 한 스크립트에서 끝난다.
 -- slots score는 expiresAtMs, activity score는 last-active ms이다. 둘을 섞어 퇴출하지 않는다.
 --
--- KEYS[1] = csl:user:{userId}:slots
--- KEYS[2] = csl:user:{userId}:devices
--- KEYS[3] = csl:user:{userId}:activity
--- KEYS[4] = csl:user:{userId}:session:{sessionId}
+-- KEYS[1] = csl:user:{u:userId}:slots
+-- KEYS[2] = csl:user:{u:userId}:devices
+-- KEYS[3] = csl:user:{u:userId}:activity
+-- KEYS[4] = csl:user:{u:userId}:session:{sessionId}
 -- ARGV[1] = ttlMs
 -- ARGV[2] = limit
 -- ARGV[3] = sessionId
@@ -15,7 +15,7 @@
 -- ARGV[7] = policy (reject | evict-lru)
 --
 -- 만료된 세션 키는 같은 hash tag 안에서 조립한다.
--- Redis Cluster는 접근 키를 KEYS에 미리 넣기를 요구하므로, 만료 ID를 미리 모르는 이 정리는 회색 지대다.
+-- Redis 7.4 Cluster는 그 키가 KEYS와 같은 슬롯이면 허용한다. 슬롯이 다르면 거절한다.
 -- 반환: { status, sessionId, activeCount, expiryMs, evictedSessionId, evictedDeviceId }
 
 local slots = KEYS[1]
@@ -36,7 +36,7 @@ local function now_ms()
 end
 
 local function session_key(sid)
-  return 'csl:user:{' .. userId .. '}:session:' .. sid
+  return 'csl:user:{u:' .. userId .. '}:session:' .. sid
 end
 
 local function drop_member(sid, writeTombstone)
@@ -52,7 +52,7 @@ local function drop_member(sid, writeTombstone)
   redis.call('ZREM', slots, sid)
   redis.call('ZREM', activity, sid)
   if writeTombstone then
-    local tomb = 'csl:user:{' .. userId .. '}:evicted:' .. sid
+    local tomb = 'csl:user:{u:' .. userId .. '}:evicted:' .. sid
     redis.call('HSET', tomb, 'reason', 'EVICTED_LRU', 'userId', userId, 'deviceId', dev or '')
     redis.call('PEXPIRE', tomb, ttlMs * 3)
   end

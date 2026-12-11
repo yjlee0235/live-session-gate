@@ -1,9 +1,9 @@
 -- 세션 TTL을 연장하고 activity score를 지금으로 갱신한다.
--- KEYS[1] = csl:user:{userId}:session:{sessionId}
--- KEYS[2] = csl:user:{userId}:slots
--- KEYS[3] = csl:user:{userId}:devices
--- KEYS[4] = csl:user:{userId}:activity
--- KEYS[5] = csl:user:{userId}:evicted:{sessionId}
+-- KEYS[1] = csl:user:{u:userId}:session:{sessionId}
+-- KEYS[2] = csl:user:{u:userId}:slots
+-- KEYS[3] = csl:user:{u:userId}:devices
+-- KEYS[4] = csl:user:{u:userId}:activity
+-- KEYS[5] = csl:user:{u:userId}:evicted:{sessionId}
 -- ARGV[1] = ttlMs
 -- ARGV[2] = sessionId
 -- ARGV[3] = userId

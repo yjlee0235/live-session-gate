@@ -26,8 +26,7 @@ class LayeredContentCache(
     private val invalidation: ContentCacheInvalidation,
 ) {
     private val revisionScript = stringScript("lua/content-cache-revision.lua")
-    private val storeScript = longScript("lua/content-cache-store.lua")
-    private val invalidateScript = longScript("lua/content-cache-invalidate.lua")
+    private val dropIfSameScript = longScript("lua/content-cache-drop-if-same.lua")
     private val originInstanceId = props.cache.instanceId.ifBlank { UUID.randomUUID().toString() }
 
     private data class LoadVersion(val local: Long, val shared: String) {
@@ -77,16 +76,14 @@ class LayeredContentCache(
                 scope = if (contentId == null) "ALL" else "ONE",
                 originInstanceId = originInstanceId,
             )
-            redis.execute(
-                invalidateScript,
-                listOf(REVISION_KEY, RedisKeys.content(contentId ?: "")),
-                UUID.randomUUID().toString(),
-                ContentCacheInvalidation.CHANNEL,
-                objectMapper.writeValueAsString(event),
-                if (contentId == null) "all" else "one",
-                "${RedisKeys.content("")}*",
-                props.cache.l1PubsubInvalidationEnabled.toString(),
-            )
+            // revision과 콘텐츠 키는 슬롯이 달라 한 Lua에 넣지 않는다.
+            redis.opsForValue().set(REVISION_KEY, UUID.randomUUID().toString())
+            if (contentId != null) redis.delete(RedisKeys.content(contentId))
+            if (props.cache.l1PubsubInvalidationEnabled) {
+                runCatching {
+                    redis.convertAndSend(ContentCacheInvalidation.CHANNEL, objectMapper.writeValueAsString(event))
+                }
+            }
         } finally {
             // The caller does not have to wait for its own asynchronous message.
             invalidation.evictLocal(contentId)
@@ -122,17 +119,19 @@ class LayeredContentCache(
 
     private fun store(value: ContentMetadata, version: LoadVersion) {
         if (!props.cache.l1Enabled && !props.cache.l2Enabled) return
-        val stored = redis.execute(
-            storeScript,
-            listOf(REVISION_KEY, RedisKeys.content(value.contentId)),
-            version.shared,
-            objectMapper.writeValueAsString(value),
-            effectiveTtl(value).toMillis().coerceAtLeast(1).toString(),
-            props.cache.l2Enabled.toString(),
-        )
+        if (redis.opsForValue().get(REVISION_KEY) != version.shared) return
+        if (props.cache.l2Enabled) {
+            val payload = objectMapper.writeValueAsString(SharedEntry(version.shared, value))
+            val ttl = effectiveTtl(value).let { if (it.isZero || it.isNegative) Duration.ofMillis(1) else it }
+            redis.opsForValue().set(RedisKeys.content(value.contentId), payload, ttl)
+            if (redis.opsForValue().get(REVISION_KEY) != version.shared) {
+                redis.execute(dropIfSameScript, listOf(RedisKeys.content(value.contentId)), payload)
+                return
+            }
+        }
         // A load predating any invalidation may finish for its caller, but must
         // not repopulate either cache with the old snapshot.
-        if (stored == 1L) cacheLocally(value, version)
+        cacheLocally(value, version)
     }
 
     private fun cacheLocally(value: ContentMetadata, version: LoadVersion) {
@@ -149,7 +148,9 @@ class LayeredContentCache(
 
     private fun readL2(contentId: String): ContentMetadata? {
         val json = redis.opsForValue().get(RedisKeys.content(contentId)) ?: return null
-        return runCatching { objectMapper.readValue<ContentMetadata>(json) }.getOrNull()
+        val stored = runCatching { objectMapper.readValue<SharedEntry>(json) }.getOrNull() ?: return null
+        if (redis.opsForValue().get(REVISION_KEY) != stored.revision) return null
+        return stored.value
     }
 
     private fun stringScript(path: String) =
@@ -168,3 +169,9 @@ class LayeredContentCache(
         private const val REVISION_KEY = "csl:cache:content:revision"
     }
 }
+
+/** 공유 캐시에 revision을 같이 넣어, 전체 무효화 이후의 이전 값을 읽지 않는다. */
+internal data class SharedEntry(
+    val revision: String,
+    val value: ContentMetadata,
+)

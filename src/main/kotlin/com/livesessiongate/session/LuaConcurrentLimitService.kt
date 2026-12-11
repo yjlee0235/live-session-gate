@@ -179,8 +179,8 @@ class LuaConcurrentLimitService(
     }
 
     private fun forgetIndexes(sessionIds: List<String>) {
-        val keys = sessionIds.filter { it.isNotEmpty() }.map { RedisKeys.sidIndex(it) }
-        if (keys.isNotEmpty()) redis.delete(keys)
+        // csl:sid:{sessionId}는 세션마다 슬롯이 다르다. 한 DEL에 넣으면 Cluster가 CROSSSLOT으로 거절한다.
+        sessionIds.filter { it.isNotEmpty() }.forEach { redis.delete(RedisKeys.sidIndex(it)) }
     }
 
     private fun userKeys(userId: String, sessionId: String) = listOf(

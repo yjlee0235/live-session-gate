@@ -69,7 +69,7 @@ class ContentCacheInvalidationIntegrationTest {
     }
 
     @Test
-    fun `전체 무효화는 다른 앱의 모든 L1과 공유 L2를 제거한다`() {
+    fun `전체 무효화는 다른 앱의 L1을 비우고 이전 공유 캐시는 다시 읽지 않는다`() {
         val appA = newApp()
         val appB = newApp()
         val oldLive = metadata("live-kickoff", "old live")

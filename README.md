@@ -85,7 +85,7 @@ flowchart LR
 - 데이터: Redis 7.4, MySQL 8.4, Caffeine
 - 검증: Testcontainers, k6
 
-세션 발급은 Redis Lua가 처리합니다. 콘텐츠 조회는 로컬 캐시(L1, Caffeine), 공유 캐시(L2, Redis), MySQL 순입니다. 로컬 캐시와 single-flight는 서버 프로세스 안에서만 동작하고, 공유 캐시용 Redis는 한 대입니다.
+세션 발급은 Redis Lua가 처리합니다. 콘텐츠 조회는 로컬 캐시(L1, Caffeine), 공유 캐시(L2, Redis), MySQL 순입니다. 로컬 캐시와 single-flight는 서버 프로세스 안에서만 동작합니다. Redis 기본은 한 대입니다. `SPRING_DATA_REDIS_CLUSTER_NODES`에 `host:port`를 쉼표로 주면 Cluster로 붙습니다. 콘텐츠 revision과 콘텐츠 키는 슬롯이 달라 한 스크립트에서 바꾸지 않습니다. 전체 무효화는 키를 훑지 않고 revision을 바꿉니다. 공유 캐시의 revision이 현재 값과 다르면 그 값은 읽지 않습니다.
 
 ## 실행
 

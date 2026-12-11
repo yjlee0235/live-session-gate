@@ -26,8 +26,15 @@ spring:
     enabled: true
   data:
     redis:
+      # Cluster는 SPRING_DATA_REDIS_CLUSTER_NODES=host:6379,host:6379 가 있을 때만 사용한다.
+      # 이 값이 없으면 아래 host/port 한 대에 붙는다.
       host: ${SPRING_DATA_REDIS_HOST:localhost}
       port: ${SPRING_DATA_REDIS_PORT:6379}
+      lettuce:
+        cluster:
+          refresh:
+            adaptive: true
+            period: 5s
 
 management:
   endpoints:
